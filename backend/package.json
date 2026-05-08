@@ -18,6 +18,7 @@
     "@aws-sdk/s3-request-presigner": "^3.787.0",
     "@google/genai": "^1.50.1",
     "@supabase/supabase-js": "^2.49.4",
+    "cookie-parser": "^1.4.7",
     "cors": "^2.8.5",
     "docx": "^9.5.0",
     "dotenv": "^17.4.1",
@@ -29,11 +30,13 @@
     "libreoffice-convert": "^1.6.0",
     "mammoth": "^1.9.0",
     "multer": "^1.4.5-lts.2",
+    "next-auth": "^5.0.0-beta.31",
     "pdfjs-dist": "^4.10.38",
     "postgres": "^3.4.9",
     "resend": "^4.5.1"
   },
   "devDependencies": {
+    "@types/cookie-parser": "^1.4.10",
     "@types/cors": "^2.8.17",
     "@types/express": "^4.17.21",
     "@types/multer": "^1.4.12",
