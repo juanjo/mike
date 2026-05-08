@@ -1,14 +1,14 @@
 "use client";
 
-import { AuthProvider } from "@/contexts/AuthContext";
+import { AuthProviders } from "@/components/auth-providers";
 import { UserProfileProvider } from "@/contexts/UserProfileContext";
 
 export function Providers({ children }: { children: React.ReactNode }) {
     return (
-        <AuthProvider>
+        <AuthProviders>
             <UserProfileProvider>
                 {children}
             </UserProfileProvider>
-        </AuthProvider>
+        </AuthProviders>
     );
 }

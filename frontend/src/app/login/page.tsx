@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import { signIn } from "next-auth/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
@@ -28,14 +28,19 @@ export default function LoginPage() {
         setError(null);
 
         try {
-            const { data, error } = await supabase.auth.signInWithPassword({
+            const result = await signIn("credentials", {
                 email,
                 password,
+                redirect: false,
             });
 
-            if (error) throw error;
-
-            router.push("/assistant");
+            if (result?.error) {
+                setError("Invalid email or password.");
+                return;
+            }
+            if (result?.ok) {
+                router.push("/assistant");
+            }
         } catch (error: any) {
             setError(error.message || "An error occurred during login");
         } finally {
