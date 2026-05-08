@@ -199,6 +199,11 @@ projectChatRouter.post("/", requireAuth, async (req, res) => {
             res.end();
         }
     } catch (err) {
-        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+        if (!res.headersSent) {
+            res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+        } else {
+            console.error("[projectChat] error after headers sent:", err);
+            try { res.end(); } catch { /* already closed */ }
+        }
     }
 });
