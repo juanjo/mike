@@ -2,7 +2,7 @@ import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
 import { db } from "../db/client";
 import { workflows, workflowShares, hiddenWorkflows, userProfiles } from "../db/schema";
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, desc } from "drizzle-orm";
 import { listAllUsers } from "../lib/users";
 
 export const workflowsRouter = Router();
@@ -104,7 +104,7 @@ workflowsRouter.get("/", requireAuth, async (req, res) => {
           ...(type ? [eq(workflows.type, type)] : []),
         ),
       )
-      .orderBy(workflows.createdAt);
+      .orderBy(desc(workflows.createdAt));
     const own = await ownQuery;
 
     // Shared workflows (where the current user's email appears in workflow_shares)
@@ -215,7 +215,7 @@ async function handleWorkflowUpdate(req: import("express").Request, res: import(
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { workflowId } = req.params;
-  const updates: Record<string, unknown> = {};
+  const updates: Partial<typeof workflows.$inferInsert> = {};
   if (req.body.title != null) updates.title = req.body.title;
   if (req.body.prompt_md != null) updates.promptMd = req.body.prompt_md;
   if (req.body.columns_config != null)
@@ -232,8 +232,7 @@ async function handleWorkflowUpdate(req: import("express").Request, res: import(
     const row = (
       await db
         .update(workflows)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .set(updates as any)
+        .set(updates)
         .where(
           and(
             eq(workflows.id, workflowId),

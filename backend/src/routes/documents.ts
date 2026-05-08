@@ -661,7 +661,7 @@ documentsRouter.post(
 
       // Also propagate the user-provided display_name to the parent document's
       // filename so the document's display name stays in sync across the UI.
-      const documentsUpdate: Record<string, unknown> = {
+      const documentsUpdate: Partial<typeof documents.$inferInsert> = {
         currentVersionId: versionRow.id,
       };
       const providedDisplayName =
@@ -680,8 +680,7 @@ documentsRouter.post(
       }
       await db
         .update(documents)
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        .set(documentsUpdate as any)
+        .set(documentsUpdate)
         .where(eq(documents.id, documentId));
 
       res.status(201).json({
