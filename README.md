@@ -20,6 +20,15 @@ cd ../frontend && npm run dev     # terminal 2
 
 Then open <http://localhost:3000>.
 
+## Local object storage (MinIO)
+
+`docker compose up -d` brings up MinIO alongside Postgres. The `mike` bucket is auto-created on first run by the `minio-init` sidecar.
+
+- **S3 API:** <http://localhost:9000> — what the backend talks to via the `R2_*` env vars.
+- **Web console:** <http://localhost:9001> — login `minioadmin` / `minioadmin`.
+
+In production these env vars point at Cloudflare R2 (or any other S3-compatible provider). The same `backend/src/lib/storage.ts` code path is used in both environments.
+
 ## Documentation
 
 - **[Local development](docs/runbooks/local-development.md)** — first-run setup and everyday workflow.
