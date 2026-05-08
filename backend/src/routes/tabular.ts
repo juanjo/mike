@@ -1631,31 +1631,33 @@ async function generateChatTitle(
     }
 }
 
+type TabularContextColumn = { index: number; name: string; prompt: string; format?: string; tags?: string[] };
+
 function buildTabularContext(
-    columns: any[],
-    docs: any[],
-    cells: any[],
+    columns: TabularContextColumn[],
+    docs: (typeof documents.$inferSelect)[],
+    cells: (typeof tabularCells.$inferSelect)[],
 ): string {
     const lines: string[] = [
         "# Tabular Review Context\n",
         "Columns (0-based index):",
     ];
-    columns.forEach((col: any, i: number) =>
+    columns.forEach((col, i) =>
         lines.push(`- COL:${i} → "${col.name}"`),
     );
     lines.push("", "Documents (0-based row index):");
-    docs.forEach((doc: any, i: number) =>
+    docs.forEach((doc, i) =>
         lines.push(`- ROW:${i} → "${doc.filename}"`),
     );
     lines.push("", "## Table Data\n");
-    lines.push(`| Document | ${columns.map((c: any) => c.name).join(" | ")} |`);
+    lines.push(`| Document | ${columns.map((c) => c.name).join(" | ")} |`);
     lines.push(`|---|${columns.map(() => "---").join("|")}|`);
-    docs.forEach((doc: any, rowIdx: number) => {
-        const rowCells = columns.map((col: any, colPos: number) => {
+    docs.forEach((doc, rowIdx) => {
+        const rowCells = columns.map((col, colPos) => {
             const cell = cells.find(
-                (c: any) =>
-                    c.document_id === doc.id && c.column_index === col.index,
-            ) as any;
+                (c) =>
+                    c.documentId === doc.id && c.columnIndex === col.index,
+            );
             if (
                 !cell ||
                 cell.status === "pending" ||
