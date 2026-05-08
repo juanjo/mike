@@ -1,11 +1,11 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
+import { db } from "../db/client";
+import { workflows, workflowShares, hiddenWorkflows, userProfiles } from "../db/schema";
+import { eq, and, inArray } from "drizzle-orm";
 import { listAllUsers } from "../lib/users";
 
 export const workflowsRouter = Router();
-
-type Db = ReturnType<typeof createServerSupabase>;
 
 type WorkflowRecord = {
   id: string;
@@ -34,19 +34,34 @@ function withWorkflowAccess<T extends Record<string, unknown>>(
   };
 }
 
+function workflowToWire(w: typeof workflows.$inferSelect): WorkflowRecord {
+  return {
+    id: w.id,
+    user_id: w.userId,
+    title: w.title,
+    type: w.type,
+    prompt_md: w.promptMd,
+    columns_config: w.columnsConfig,
+    practice: w.practice,
+    is_system: w.isSystem,
+    created_at: w.createdAt,
+  };
+}
+
 async function resolveWorkflowAccess(
   workflowId: string,
   userId: string,
   userEmail: string | null | undefined,
-  db: Db,
 ): Promise<WorkflowAccess> {
-  const { data: workflow } = await db
-    .from("workflows")
-    .select("*")
-    .eq("id", workflowId)
-    .single();
-  if (!workflow) return null;
-  const workflowRecord = workflow as WorkflowRecord;
+  const row = (
+    await db
+      .select()
+      .from(workflows)
+      .where(eq(workflows.id, workflowId))
+      .limit(1)
+  )[0];
+  if (!row) return null;
+  const workflowRecord = workflowToWire(row);
   if (workflowRecord.user_id === userId) {
     return { workflow: workflowRecord, allowEdit: true, isOwner: true };
   }
@@ -54,15 +69,21 @@ async function resolveWorkflowAccess(
   const normalizedUserEmail = (userEmail ?? "").trim().toLowerCase();
   if (!normalizedUserEmail) return null;
 
-  const { data: share } = await db
-    .from("workflow_shares")
-    .select("allow_edit")
-    .eq("workflow_id", workflowId)
-    .eq("shared_with_email", normalizedUserEmail)
-    .maybeSingle();
+  const share = (
+    await db
+      .select({ allowEdit: workflowShares.allowEdit })
+      .from(workflowShares)
+      .where(
+        and(
+          eq(workflowShares.workflowId, workflowId),
+          eq(workflowShares.sharedWithEmail, normalizedUserEmail),
+        ),
+      )
+      .limit(1)
+  )[0];
   if (!share) return null;
 
-  return { workflow: workflowRecord, allowEdit: !!share.allow_edit, isOwner: false };
+  return { workflow: workflowRecord, allowEdit: !!share.allowEdit, isOwner: false };
 }
 
 // GET /workflows
@@ -70,65 +91,85 @@ workflowsRouter.get("/", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string;
   const { type } = req.query as { type?: string };
-  const db = createServerSupabase();
 
-  // Own workflows
-  let ownQuery = db
-    .from("workflows")
-    .select("*")
-    .eq("user_id", userId)
-    .eq("is_system", false)
-    .order("created_at", { ascending: false });
-  if (type) ownQuery = ownQuery.eq("type", type);
-  const { data: own, error: ownErr } = await ownQuery;
-  if (ownErr) return void res.status(500).json({ detail: ownErr.message });
+  try {
+    // Own workflows
+    const ownQuery = db
+      .select()
+      .from(workflows)
+      .where(
+        and(
+          eq(workflows.userId, userId),
+          eq(workflows.isSystem, false),
+          ...(type ? [eq(workflows.type, type)] : []),
+        ),
+      )
+      .orderBy(workflows.createdAt);
+    const own = await ownQuery;
 
-  // Shared workflows (where the current user's email appears in workflow_shares)
-  const normalizedUserEmail = userEmail.trim().toLowerCase();
-  const { data: shares } = await db
-    .from("workflow_shares")
-    .select("workflow_id, shared_by_user_id, allow_edit")
-    .eq("shared_with_email", normalizedUserEmail);
+    // Shared workflows (where the current user's email appears in workflow_shares)
+    const normalizedUserEmail = userEmail.trim().toLowerCase();
+    const shares = await db
+      .select({
+        workflowId: workflowShares.workflowId,
+        sharedByUserId: workflowShares.sharedByUserId,
+        allowEdit: workflowShares.allowEdit,
+      })
+      .from(workflowShares)
+      .where(eq(workflowShares.sharedWithEmail, normalizedUserEmail));
 
-  let sharedWorkflows: Record<string, unknown>[] = [];
-  if (shares && shares.length > 0) {
-    const sharedIds = shares.map((s) => s.workflow_id);
-    let sharedQuery = db.from("workflows").select("*").in("id", sharedIds);
-    if (type) sharedQuery = sharedQuery.eq("type", type);
-    const { data: wfs } = await sharedQuery;
+    let sharedWorkflows: Record<string, unknown>[] = [];
+    if (shares.length > 0) {
+      const sharedIds = shares.map((s) => s.workflowId as string);
+      const sharedQuery = db
+        .select()
+        .from(workflows)
+        .where(
+          and(
+            inArray(workflows.id, sharedIds),
+            ...(type ? [eq(workflows.type, type)] : []),
+          ),
+        );
+      const wfs = await sharedQuery;
 
-    if (wfs && wfs.length > 0) {
-      // Fetch sharer profiles
-      const sharerIds = [...new Set(shares.map((s) => s.shared_by_user_id).filter(Boolean))];
-      const { data: profiles } = sharerIds.length > 0
-        ? await db.from("user_profiles").select("user_id, display_name").in("user_id", sharerIds)
-        : { data: [] };
+      if (wfs.length > 0) {
+        // Fetch sharer profiles
+        const sharerIds = [...new Set(shares.map((s) => s.sharedByUserId).filter(Boolean))] as string[];
+        const profiles = sharerIds.length > 0
+          ? await db
+              .select({ userId: userProfiles.userId, displayName: userProfiles.displayName })
+              .from(userProfiles)
+              .where(inArray(userProfiles.userId, sharerIds as `${string}-${string}-${string}-${string}-${string}`[]))
+          : [];
 
-      // Fetch sharer emails via Drizzle
-      const allUsers = await listAllUsers();
-      const userEmailById = new Map<string, string>();
-      for (const u of allUsers) {
-        if (u.email) userEmailById.set(u.id, u.email);
-      }
+        // Fetch sharer emails via Drizzle
+        const allUsers = await listAllUsers();
+        const userEmailById = new Map<string, string>();
+        for (const u of allUsers) {
+          if (u.email) userEmailById.set(u.id, u.email);
+        }
 
-      sharedWorkflows = wfs.map((wf) => {
-        const share = shares.find((s) => s.workflow_id === wf.id);
-        const sharerId = share?.shared_by_user_id;
-        const profile = profiles?.find((p) => p.user_id === sharerId);
-        const shared_by_name = profile?.display_name || (sharerId ? (userEmailById.get(sharerId) ?? null) : null);
-        return withWorkflowAccess(wf, {
-          allowEdit: !!share?.allow_edit,
-          isOwner: false,
-          sharedByName: shared_by_name,
+        sharedWorkflows = wfs.map((wf) => {
+          const share = shares.find((s) => s.workflowId === wf.id);
+          const sharerId = share?.sharedByUserId;
+          const profile = profiles.find((p) => p.userId === sharerId);
+          const shared_by_name = profile?.displayName || (sharerId ? (userEmailById.get(sharerId) ?? null) : null);
+          return withWorkflowAccess(workflowToWire(wf), {
+            allowEdit: !!share?.allowEdit,
+            isOwner: false,
+            sharedByName: shared_by_name,
+          });
         });
-      });
+      }
     }
-  }
 
-  const ownWithFlag = (own ?? []).map((wf) =>
-    withWorkflowAccess(wf, { allowEdit: true, isOwner: true }),
-  );
-  res.json([...ownWithFlag, ...sharedWorkflows]);
+    const ownWithFlag = own.map((wf) =>
+      withWorkflowAccess(workflowToWire(wf), { allowEdit: true, isOwner: true }),
+    );
+    res.json([...ownWithFlag, ...sharedWorkflows]);
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /workflows
@@ -148,22 +189,26 @@ workflowsRouter.post("/", requireAuth, async (req, res) => {
       .status(400)
       .json({ detail: "type must be 'assistant' or 'tabular'" });
 
-  const db = createServerSupabase();
-  const { data, error } = await db
-    .from("workflows")
-    .insert({
-      user_id: userId,
-      title: title.trim(),
-      type,
-      prompt_md: prompt_md ?? null,
-      columns_config: columns_config ?? null,
-      practice: practice ?? null,
-      is_system: false,
-    })
-    .select("*")
-    .single();
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(201).json(data);
+  try {
+    const row = (
+      await db
+        .insert(workflows)
+        .values({
+          userId,
+          title: title.trim(),
+          type,
+          promptMd: prompt_md ?? null,
+          columnsConfig: columns_config ?? null,
+          practice: practice ?? null,
+          isSystem: false,
+        })
+        .returning()
+    )[0];
+    if (!row) return void res.status(500).json({ detail: "Failed to create workflow" });
+    res.status(201).json(workflowToWire(row));
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 async function handleWorkflowUpdate(req: import("express").Request, res: import("express").Response) {
@@ -172,35 +217,44 @@ async function handleWorkflowUpdate(req: import("express").Request, res: import(
   const { workflowId } = req.params;
   const updates: Record<string, unknown> = {};
   if (req.body.title != null) updates.title = req.body.title;
-  if (req.body.prompt_md != null) updates.prompt_md = req.body.prompt_md;
+  if (req.body.prompt_md != null) updates.promptMd = req.body.prompt_md;
   if (req.body.columns_config != null)
-    updates.columns_config = req.body.columns_config;
+    updates.columnsConfig = req.body.columns_config;
   if ("practice" in req.body) updates.practice = req.body.practice ?? null;
 
-  const db = createServerSupabase();
-  const access = await resolveWorkflowAccess(workflowId, userId, userEmail, db);
-  if (!access || access.workflow.is_system || !access.allowEdit) {
-    return void res
-      .status(404)
-      .json({ detail: "Workflow not found or not editable" });
+  try {
+    const access = await resolveWorkflowAccess(workflowId, userId, userEmail);
+    if (!access || access.workflow.is_system || !access.allowEdit) {
+      return void res
+        .status(404)
+        .json({ detail: "Workflow not found or not editable" });
+    }
+    const row = (
+      await db
+        .update(workflows)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .set(updates as any)
+        .where(
+          and(
+            eq(workflows.id, workflowId),
+            eq(workflows.isSystem, false),
+          ),
+        )
+        .returning()
+    )[0];
+    if (!row)
+      return void res
+        .status(404)
+        .json({ detail: "Workflow not found or not editable" });
+    res.json(
+      withWorkflowAccess(workflowToWire(row), {
+        allowEdit: access.allowEdit,
+        isOwner: access.isOwner,
+      }),
+    );
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
-  const { data, error } = await db
-    .from("workflows")
-    .update(updates)
-    .eq("id", workflowId)
-    .eq("is_system", false)
-    .select("*")
-    .single();
-  if (error || !data)
-    return void res
-      .status(404)
-      .json({ detail: "Workflow not found or not editable" });
-  res.json(
-    withWorkflowAccess(data, {
-      allowEdit: access.allowEdit,
-      isOwner: access.isOwner,
-    }),
-  );
 }
 
 // PUT /workflows/:workflowId
@@ -213,27 +267,34 @@ workflowsRouter.patch("/:workflowId", requireAuth, handleWorkflowUpdate);
 workflowsRouter.delete("/:workflowId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { workflowId } = req.params;
-  const db = createServerSupabase();
-  const { error } = await db
-    .from("workflows")
-    .delete()
-    .eq("id", workflowId)
-    .eq("user_id", userId)
-    .eq("is_system", false);
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(204).send();
+  try {
+    await db
+      .delete(workflows)
+      .where(
+        and(
+          eq(workflows.id, workflowId),
+          eq(workflows.userId, userId),
+          eq(workflows.isSystem, false),
+        ),
+      );
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /workflows/hidden
 workflowsRouter.get("/hidden", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
-  const db = createServerSupabase();
-  const { data, error } = await db
-    .from("hidden_workflows")
-    .select("workflow_id")
-    .eq("user_id", userId);
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.json((data ?? []).map((r) => r.workflow_id));
+  try {
+    const rows = await db
+      .select({ workflowId: hiddenWorkflows.workflowId })
+      .from(hiddenWorkflows)
+      .where(eq(hiddenWorkflows.userId, userId));
+    res.json(rows.map((r) => r.workflowId));
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /workflows/hidden
@@ -242,26 +303,34 @@ workflowsRouter.post("/hidden", requireAuth, async (req, res) => {
   const { workflow_id } = req.body as { workflow_id: string };
   if (!workflow_id?.trim())
     return void res.status(400).json({ detail: "workflow_id is required" });
-  const db = createServerSupabase();
-  const { error } = await db
-    .from("hidden_workflows")
-    .upsert({ user_id: userId, workflow_id }, { onConflict: "user_id,workflow_id" });
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(204).send();
+  try {
+    await db
+      .insert(hiddenWorkflows)
+      .values({ userId, workflowId: workflow_id })
+      .onConflictDoNothing({ target: [hiddenWorkflows.userId, hiddenWorkflows.workflowId] });
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // DELETE /workflows/hidden/:workflowId
 workflowsRouter.delete("/hidden/:workflowId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { workflowId } = req.params;
-  const db = createServerSupabase();
-  const { error } = await db
-    .from("hidden_workflows")
-    .delete()
-    .eq("user_id", userId)
-    .eq("workflow_id", workflowId);
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(204).send();
+  try {
+    await db
+      .delete(hiddenWorkflows)
+      .where(
+        and(
+          eq(hiddenWorkflows.userId, userId),
+          eq(hiddenWorkflows.workflowId, workflowId),
+        ),
+      );
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /workflows/:workflowId
@@ -269,59 +338,96 @@ workflowsRouter.get("/:workflowId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { workflowId } = req.params;
-  const db = createServerSupabase();
-  const access = await resolveWorkflowAccess(workflowId, userId, userEmail, db);
-  if (!access)
-    return void res.status(404).json({ detail: "Workflow not found" });
-  res.json(
-    withWorkflowAccess(access.workflow, {
-      allowEdit: access.allowEdit,
-      isOwner: access.isOwner,
-    }),
-  );
+  try {
+    const access = await resolveWorkflowAccess(workflowId, userId, userEmail);
+    if (!access)
+      return void res.status(404).json({ detail: "Workflow not found" });
+    res.json(
+      withWorkflowAccess(access.workflow, {
+        allowEdit: access.allowEdit,
+        isOwner: access.isOwner,
+      }),
+    );
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /workflows/:workflowId/shares
 workflowsRouter.get("/:workflowId/shares", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { workflowId } = req.params;
-  const db = createServerSupabase();
+  try {
+    const wf = (
+      await db
+        .select({ id: workflows.id })
+        .from(workflows)
+        .where(
+          and(
+            eq(workflows.id, workflowId),
+            eq(workflows.userId, userId),
+            eq(workflows.isSystem, false),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (!wf) return void res.status(404).json({ detail: "Workflow not found or not editable" });
 
-  const { data: wf } = await db
-    .from("workflows")
-    .select("id")
-    .eq("id", workflowId)
-    .eq("user_id", userId)
-    .eq("is_system", false)
-    .single();
-  if (!wf) return void res.status(404).json({ detail: "Workflow not found or not editable" });
+    const shares = await db
+      .select({
+        id: workflowShares.id,
+        sharedWithEmail: workflowShares.sharedWithEmail,
+        allowEdit: workflowShares.allowEdit,
+        createdAt: workflowShares.createdAt,
+      })
+      .from(workflowShares)
+      .where(eq(workflowShares.workflowId, workflowId))
+      .orderBy(workflowShares.createdAt);
 
-  const { data: shares, error } = await db
-    .from("workflow_shares")
-    .select("id, shared_with_email, allow_edit, created_at")
-    .eq("workflow_id", workflowId)
-    .order("created_at", { ascending: true });
-  if (error) return void res.status(500).json({ detail: error.message });
-
-  res.json(shares ?? []);
+    res.json(
+      shares.map((s) => ({
+        id: s.id,
+        shared_with_email: s.sharedWithEmail,
+        allow_edit: s.allowEdit,
+        created_at: s.createdAt,
+      })),
+    );
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // DELETE /workflows/:workflowId/shares/:shareId
 workflowsRouter.delete("/:workflowId/shares/:shareId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { workflowId, shareId } = req.params;
-  const db = createServerSupabase();
+  try {
+    const wf = (
+      await db
+        .select({ id: workflows.id })
+        .from(workflows)
+        .where(
+          and(
+            eq(workflows.id, workflowId),
+            eq(workflows.userId, userId),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (!wf) return void res.status(404).json({ detail: "Workflow not found" });
 
-  const { data: wf } = await db
-    .from("workflows")
-    .select("id")
-    .eq("id", workflowId)
-    .eq("user_id", userId)
-    .single();
-  if (!wf) return void res.status(404).json({ detail: "Workflow not found" });
-
-  await db.from("workflow_shares").delete().eq("id", shareId).eq("workflow_id", workflowId);
-  res.status(204).send();
+    await db
+      .delete(workflowShares)
+      .where(
+        and(
+          eq(workflowShares.id, shareId),
+          eq(workflowShares.workflowId, workflowId),
+        ),
+      );
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /workflows/:workflowId/share
@@ -332,29 +438,41 @@ workflowsRouter.post("/:workflowId/share", requireAuth, async (req, res) => {
 
   if (!emails?.length) return void res.status(400).json({ detail: "emails is required" });
 
-  const db = createServerSupabase();
-  // Verify ownership
-  const { data: wf } = await db
-    .from("workflows")
-    .select("id")
-    .eq("id", workflowId)
-    .eq("user_id", userId)
-    .eq("is_system", false)
-    .single();
-  if (!wf) return void res.status(404).json({ detail: "Workflow not found or not editable" });
+  try {
+    // Verify ownership
+    const wf = (
+      await db
+        .select({ id: workflows.id })
+        .from(workflows)
+        .where(
+          and(
+            eq(workflows.id, workflowId),
+            eq(workflows.userId, userId),
+            eq(workflows.isSystem, false),
+          ),
+        )
+        .limit(1)
+    )[0];
+    if (!wf) return void res.status(404).json({ detail: "Workflow not found or not editable" });
 
-  const rows = emails.map((email: string) => ({
-    workflow_id: workflowId,
-    shared_by_user_id: userId,
-    shared_with_email: email.trim().toLowerCase(),
-    allow_edit: allow_edit ?? false,
-  }));
-  // Upsert on (workflow_id, shared_with_email) so re-sharing to the same
-  // person updates the existing row instead of stacking duplicates.
-  const { error } = await db
-    .from("workflow_shares")
-    .upsert(rows, { onConflict: "workflow_id,shared_with_email" });
-  if (error) return void res.status(500).json({ detail: error.message });
+    const rows = emails.map((email: string) => ({
+      workflowId,
+      sharedByUserId: userId,
+      sharedWithEmail: email.trim().toLowerCase(),
+      allowEdit: allow_edit ?? false,
+    }));
+    // Upsert on (workflow_id, shared_with_email) so re-sharing to the same
+    // person updates the existing row instead of stacking duplicates.
+    await db
+      .insert(workflowShares)
+      .values(rows)
+      .onConflictDoUpdate({
+        target: [workflowShares.workflowId, workflowShares.sharedWithEmail],
+        set: { allowEdit: allow_edit ?? false },
+      });
 
-  res.status(204).send();
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
