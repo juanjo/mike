@@ -7,7 +7,7 @@ How to set up and run Mike locally.
 - Node 20+ and npm.
 - Docker (for Postgres and MinIO). Docker Desktop or Colima both work.
 - LibreOffice on the host (DOC/DOCX → PDF conversion via `libreoffice-convert`).
-- API keys for at least one LLM provider (Anthropic, Google, or OpenRouter).
+- (Optional) API keys for at least one LLM provider — Anthropic, Google, or OpenRouter. Not needed for first-run exploration: signup, projects, and document upload all work without one. Required for the assistant and generation features.
 
 Object storage no longer requires an external account — `docker compose` brings up MinIO and auto-creates the `mike` bucket. See [ADR-0002](../adr/0002-minio-for-local-s3-storage.md).
 
@@ -25,6 +25,8 @@ Object storage no longer requires an external account — `docker compose` bring
 
    MinIO web console: <http://localhost:9001> (login `minioadmin` / `minioadmin`).
 
+   On first Postgres boot, `db/init/01-extensions.sql` runs automatically and enables the `pgcrypto` extension. If you wipe the data volume (see "Reset local DB" below), it runs again on next start.
+
 2. **Install backend deps and apply the schema.**
    ```bash
    cd backend
@@ -35,8 +37,9 @@ Object storage no longer requires an external account — `docker compose` bring
 3. **Install frontend deps.**
    ```bash
    cd ../frontend
-   npm install
+   npm install --legacy-peer-deps
    ```
+   The `--legacy-peer-deps` flag is currently required because of a peer-dep conflict between the pinned `next` version and `@opennextjs/cloudflare`. Tracked in `docs/deferred.md`; remove the flag once the underlying versions are aligned.
 
 4. **Generate `AUTH_SECRET`.**
    ```bash
@@ -46,7 +49,7 @@ Object storage no longer requires an external account — `docker compose` bring
 
 5. **Create `backend/.env`** by copying `backend/.env.example`. The defaults work as-is for local development (Postgres + MinIO + bucket `mike`). You only need to fill in:
    - `AUTH_SECRET=<value from step 4>`
-   - LLM provider keys (Anthropic / Google / OpenRouter / Resend).
+   - At least one LLM provider key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`) if you want to use assistant / generation features. Skip if you're just exploring.
 
    The pre-populated `R2_*` block points at the local MinIO from step 1. To talk to a real R2 bucket instead, replace the values; the storage code is provider-agnostic (see [ADR-0002](../adr/0002-minio-for-local-s3-storage.md)).
 
