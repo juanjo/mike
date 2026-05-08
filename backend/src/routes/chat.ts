@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
+import { db } from "../db/client";
+import { chats, chatMessages, projects, documentEdits, documentVersions } from "../db/schema";
+import { eq, and, or, inArray, asc, desc } from "drizzle-orm";
 import {
     buildDocContext,
     buildMessages,
@@ -16,6 +18,43 @@ import { checkProjectAccess } from "../lib/access";
 
 export const chatRouter = Router();
 
+// Helpers to map Drizzle camelCase to wire-shape snake_case
+function chatToWire(c: {
+    id: string;
+    projectId: string | null;
+    userId: string;
+    title: string | null;
+    createdAt: string;
+}) {
+    return {
+        id: c.id,
+        project_id: c.projectId,
+        user_id: c.userId,
+        title: c.title,
+        created_at: c.createdAt,
+    };
+}
+
+function messageToWire(m: {
+    id: string;
+    chatId: string;
+    role: string;
+    content: unknown;
+    files: unknown;
+    annotations: unknown;
+    createdAt: string;
+}) {
+    return {
+        id: m.id,
+        chat_id: m.chatId,
+        role: m.role,
+        content: m.content,
+        files: m.files,
+        annotations: m.annotations,
+        created_at: m.createdAt,
+    };
+}
+
 // GET /chat
 // Visible chats = the user's own chats + every chat under a project the
 // user owns (so a project owner sees all collaborator chats in their
@@ -24,44 +63,51 @@ export const chatRouter = Router();
 // listed per-project via GET /projects/:projectId/chats.
 chatRouter.get("/", requireAuth, async (req, res) => {
     const userId = res.locals.userId as string;
-    const db = createServerSupabase();
 
-    const { data: ownProjects, error: projErr } = await db
-        .from("projects")
-        .select("id")
-        .eq("user_id", userId);
-    if (projErr) return void res.status(500).json({ detail: projErr.message });
-    const ownProjectIds = ((ownProjects ?? []) as { id: string }[]).map(
-        (p) => p.id,
-    );
+    try {
+        const ownProjectRows = await db
+            .select({ id: projects.id })
+            .from(projects)
+            .where(eq(projects.userId, userId));
+        const ownProjectIds = ownProjectRows.map((p) => p.id);
 
-    const filter =
-        ownProjectIds.length > 0
-            ? `user_id.eq.${userId},project_id.in.(${ownProjectIds.join(",")})`
-            : `user_id.eq.${userId}`;
+        const rows = await (ownProjectIds.length > 0
+            ? db
+                  .select()
+                  .from(chats)
+                  .where(or(eq(chats.userId, userId), inArray(chats.projectId, ownProjectIds)))
+                  .orderBy(desc(chats.createdAt))
+            : db
+                  .select()
+                  .from(chats)
+                  .where(eq(chats.userId, userId))
+                  .orderBy(desc(chats.createdAt)));
 
-    const { data, error } = await db
-        .from("chats")
-        .select("*")
-        .or(filter)
-        .order("created_at", { ascending: false });
-    if (error) return void res.status(500).json({ detail: error.message });
-    res.json(data ?? []);
+        res.json(rows.map(chatToWire));
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // POST /chat/create
 chatRouter.post("/create", requireAuth, async (req, res) => {
     const userId = res.locals.userId as string;
     const projectId: string | null = req.body.project_id ?? null;
-    const db = createServerSupabase();
-    const { data, error } = await db
-        .from("chats")
-        .insert({ user_id: userId, project_id: projectId ?? undefined })
-        .select("id")
-        .single();
 
-    if (error) return void res.status(500).json({ detail: error.message });
-    res.json({ id: data.id });
+    try {
+        const newChat = (
+            await db
+                .insert(chats)
+                .values({ userId, projectId: projectId ?? undefined })
+                .returning({ id: chats.id })
+        )[0];
+
+        if (!newChat)
+            return void res.status(500).json({ detail: "Failed to create chat" });
+        res.json({ id: newChat.id });
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // GET /chat/:chatId
@@ -69,37 +115,44 @@ chatRouter.get("/:chatId", requireAuth, async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { chatId } = req.params;
-    const db = createServerSupabase();
 
-    const { data: chat, error } = await db
-        .from("chats")
-        .select("*")
-        .eq("id", chatId)
-        .single();
-    if (error || !chat)
-        return void res.status(404).json({ detail: "Chat not found" });
-    // Owner of the chat OR a member of the chat's project can view it.
-    let canView = chat.user_id === userId;
-    if (!canView && chat.project_id) {
-        const access = await checkProjectAccess(
-            chat.project_id,
-            userId,
-            userEmail,
-            db,
-        );
-        canView = access.ok;
+    try {
+        const chat = (
+            await db
+                .select()
+                .from(chats)
+                .where(eq(chats.id, chatId))
+                .limit(1)
+        )[0];
+
+        if (!chat)
+            return void res.status(404).json({ detail: "Chat not found" });
+
+        // Owner of the chat OR a member of the chat's project can view it.
+        let canView = chat.userId === userId;
+        if (!canView && chat.projectId) {
+            const access = await checkProjectAccess(
+                chat.projectId,
+                userId,
+                userEmail,
+            );
+            canView = access.ok;
+        }
+        if (!canView)
+            return void res.status(404).json({ detail: "Chat not found" });
+
+        const msgRows = await db
+            .select()
+            .from(chatMessages)
+            .where(eq(chatMessages.chatId, chatId))
+            .orderBy(asc(chatMessages.createdAt));
+
+        const wireMessages = msgRows.map(messageToWire);
+        const hydrated = await hydrateEditStatuses(wireMessages);
+        res.json({ chat: chatToWire(chat), messages: hydrated });
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
     }
-    if (!canView)
-        return void res.status(404).json({ detail: "Chat not found" });
-
-    const { data: messages } = await db
-        .from("chat_messages")
-        .select("*")
-        .eq("chat_id", chatId)
-        .order("created_at", { ascending: true });
-
-    const hydrated = await hydrateEditStatuses(messages ?? [], db);
-    res.json({ chat, messages: hydrated });
 });
 
 // Stored message annotations/events capture the `status` at the time the
@@ -109,7 +162,6 @@ chatRouter.get("/:chatId", requireAuth, async (req, res) => {
 // EditCards render with the real state.
 async function hydrateEditStatuses(
     messages: Record<string, unknown>[],
-    db: ReturnType<typeof createServerSupabase>,
 ): Promise<Record<string, unknown>[]> {
     const editIds = new Set<string>();
     const versionIds = new Set<string>();
@@ -139,11 +191,11 @@ async function hydrateEditStatuses(
     // Edit status patch.
     const statusById = new Map<string, "pending" | "accepted" | "rejected">();
     if (editIds.size > 0) {
-        const { data: rows } = await db
-            .from("document_edits")
-            .select("id, status")
-            .in("id", Array.from(editIds));
-        for (const r of (rows ?? []) as { id: string; status: string }[]) {
+        const rows = await db
+            .select({ id: documentEdits.id, status: documentEdits.status })
+            .from(documentEdits)
+            .where(inArray(documentEdits.id, Array.from(editIds)));
+        for (const r of rows as { id: string; status: string }[]) {
             if (
                 r.status === "pending" ||
                 r.status === "accepted" ||
@@ -159,15 +211,12 @@ async function hydrateEditStatuses(
     // document_versions so the UI can render "V3" chips + download filenames.
     const versionNumberById = new Map<string, number | null>();
     if (versionIds.size > 0) {
-        const { data: vrows } = await db
-            .from("document_versions")
-            .select("id, version_number")
-            .in("id", Array.from(versionIds));
-        for (const r of (vrows ?? []) as {
-            id: string;
-            version_number: number | null;
-        }[]) {
-            versionNumberById.set(r.id, r.version_number ?? null);
+        const vrows = await db
+            .select({ id: documentVersions.id, versionNumber: documentVersions.versionNumber })
+            .from(documentVersions)
+            .where(inArray(documentVersions.id, Array.from(versionIds)));
+        for (const r of vrows as { id: string; versionNumber: number | null }[]) {
+            versionNumberById.set(r.id, r.versionNumber ?? null);
         }
     }
 
@@ -227,33 +276,36 @@ chatRouter.patch("/:chatId", requireAuth, async (req, res) => {
     if (!title)
         return void res.status(400).json({ detail: "title is required" });
 
-    const db = createServerSupabase();
-    const { data, error } = await db
-        .from("chats")
-        .update({ title })
-        .eq("id", chatId)
-        .eq("user_id", userId)
-        .select("id, title")
-        .single();
+    try {
+        const updated = (
+            await db
+                .update(chats)
+                .set({ title })
+                .where(and(eq(chats.id, chatId), eq(chats.userId, userId)))
+                .returning({ id: chats.id, title: chats.title })
+        )[0];
 
-    if (error || !data)
-        return void res.status(404).json({ detail: "Chat not found" });
-    res.json(data);
+        if (!updated)
+            return void res.status(404).json({ detail: "Chat not found" });
+        res.json({ id: updated.id, title: updated.title });
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // DELETE /chat/:chatId
 chatRouter.delete("/:chatId", requireAuth, async (req, res) => {
     const userId = res.locals.userId as string;
     const { chatId } = req.params;
-    const db = createServerSupabase();
-    const { error } = await db
-        .from("chats")
-        .delete()
-        .eq("id", chatId)
-        .eq("user_id", userId);
 
-    if (error) return void res.status(500).json({ detail: error.message });
-    res.status(204).send();
+    try {
+        await db
+            .delete(chats)
+            .where(and(eq(chats.id, chatId), eq(chats.userId, userId)));
+        res.status(204).send();
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // POST /chat/:chatId/generate-title
@@ -265,33 +317,30 @@ chatRouter.post("/:chatId/generate-title", requireAuth, async (req, res) => {
     if (!message)
         return void res.status(400).json({ detail: "message is required" });
 
-    const db = createServerSupabase();
-    const { data: chat, error } = await db
-        .from("chats")
-        .select("id, user_id, project_id")
-        .eq("id", chatId)
-        .single();
-
-    if (error || !chat)
-        return void res.status(404).json({ detail: "Chat not found" });
-    let canTitle = chat.user_id === userId;
-    if (!canTitle && chat.project_id) {
-        const access = await checkProjectAccess(
-            chat.project_id,
-            userId,
-            userEmail,
-            db,
-        );
-        canTitle = access.ok;
-    }
-    if (!canTitle)
-        return void res.status(404).json({ detail: "Chat not found" });
-
     try {
-        const { title_model, api_keys } = await getUserModelSettings(
-            userId,
-            db,
-        );
+        const chat = (
+            await db
+                .select({ id: chats.id, userId: chats.userId, projectId: chats.projectId })
+                .from(chats)
+                .where(eq(chats.id, chatId))
+                .limit(1)
+        )[0];
+
+        if (!chat)
+            return void res.status(404).json({ detail: "Chat not found" });
+        let canTitle = chat.userId === userId;
+        if (!canTitle && chat.projectId) {
+            const access = await checkProjectAccess(
+                chat.projectId,
+                userId,
+                userEmail,
+            );
+            canTitle = access.ok;
+        }
+        if (!canTitle)
+            return void res.status(404).json({ detail: "Chat not found" });
+
+        const { title_model, api_keys } = await getUserModelSettings(userId);
         const titleText = await completeText({
             model: title_model,
             user: `Generate a concise title (3–6 words) for a chat in an AI Legal Platform that starts with this message. The title should describe the topic or document — do NOT include words like "Legal Assistant", "AI", "Chat", or any similar prefix. Return only the title, no quotes or punctuation.\n\nMessage: ${message.slice(0, 500)}`,
@@ -301,10 +350,9 @@ chatRouter.post("/:chatId/generate-title", requireAuth, async (req, res) => {
         const title = titleText.trim() || message.slice(0, 60);
 
         await db
-            .from("chats")
-            .update({ title })
-            .eq("id", chatId)
-            .eq("user_id", userId);
+            .update(chats)
+            .set({ title })
+            .where(and(eq(chats.id, chatId), eq(chats.userId, userId)));
 
         res.json({ title });
     } catch (err) {
@@ -332,156 +380,161 @@ chatRouter.post("/", requireAuth, async (req, res) => {
     });
 
     const userEmail = res.locals.userEmail as string | undefined;
-    const db = createServerSupabase();
     let chatId = chat_id ?? null;
     let chatTitle: string | null = null;
 
-    if (chatId) {
-        // Either chat owner OR a member of the chat's project can post.
-        const { data: existing } = await db
-            .from("chats")
-            .select("id, title, user_id, project_id")
-            .eq("id", chatId)
-            .single();
-        let canUse = !!existing && existing.user_id === userId;
-        if (!canUse && existing?.project_id) {
-            const access = await checkProjectAccess(
-                existing.project_id,
-                userId,
-                userEmail,
-                db,
-            );
-            canUse = access.ok;
-        }
-        if (!canUse || !existing) chatId = null;
-        else chatTitle = existing.title;
-    }
-
-    if (!chatId) {
-        // If creating a chat tied to a project, the user must have access
-        // to the project (own or shared).
-        if (project_id) {
-            const access = await checkProjectAccess(
-                project_id,
-                userId,
-                userEmail,
-                db,
-            );
-            if (!access.ok)
-                return void res
-                    .status(404)
-                    .json({ detail: "Project not found" });
-        }
-        const { data: newChat, error } = await db
-            .from("chats")
-            .insert({ user_id: userId, project_id: project_id ?? null })
-            .select("id, title")
-            .single();
-        if (error || !newChat) {
-            console.error("[chat/stream] failed to create chat", error);
-            return void res
-                .status(500)
-                .json({ detail: "Failed to create chat" });
-        }
-        chatId = newChat.id as string;
-        chatTitle = newChat.title;
-    }
-
-    console.log("[chat/stream] resolved chatId", chatId);
-
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
-    if (lastUser) {
-        await db.from("chat_messages").insert({
-            chat_id: chatId,
-            role: "user",
-            content: lastUser.content,
-            files: lastUser.files ?? null,
-            workflow: lastUser.workflow ?? null,
-        });
-    }
-
-    const { docIndex, docStore } = await buildDocContext(
-        messages,
-        userId,
-        db,
-        chatId,
-    );
-    const docAvailability = Object.entries(docIndex).map(([doc_id, info]) => ({
-        doc_id,
-        filename: info.filename,
-    }));
-    const enrichedMessages = await enrichWithPriorEvents(
-        messages,
-        chatId,
-        db,
-        docIndex,
-    );
-    const apiMessages = buildMessages(enrichedMessages, docAvailability);
-
-    const workflowStore = await buildWorkflowStore(userId, userEmail, db);
-
-    console.log("[chat/stream] starting LLM stream", {
-        apiMessageCount: apiMessages.length,
-        docCount: Object.keys(docIndex).length,
-        workflowCount: Object.keys(workflowStore).length,
-    });
-
-    res.setHeader("Content-Type", "text/event-stream");
-    res.setHeader("Cache-Control", "no-cache");
-    res.setHeader("Connection", "keep-alive");
-    res.setHeader("X-Accel-Buffering", "no");
-    res.flushHeaders();
-
-    const write = (line: string) => res.write(line);
-
-    const apiKeys = await getUserApiKeys(userId, db);
-
     try {
-        write(`data: ${JSON.stringify({ type: "chat_id", chatId })}\n\n`);
+        if (chatId) {
+            // Either chat owner OR a member of the chat's project can post.
+            const existing = (
+                await db
+                    .select({ id: chats.id, title: chats.title, userId: chats.userId, projectId: chats.projectId })
+                    .from(chats)
+                    .where(eq(chats.id, chatId))
+                    .limit(1)
+            )[0];
+            let canUse = !!existing && existing.userId === userId;
+            if (!canUse && existing?.projectId) {
+                const access = await checkProjectAccess(
+                    existing.projectId,
+                    userId,
+                    userEmail,
+                );
+                canUse = access.ok;
+            }
+            if (!canUse || !existing) chatId = null;
+            else chatTitle = existing.title ?? null;
+        }
 
-        const { fullText, events } = await runLLMStream({
-            apiMessages,
-            docStore,
-            docIndex,
+        if (!chatId) {
+            // If creating a chat tied to a project, the user must have access
+            // to the project (own or shared).
+            if (project_id) {
+                const access = await checkProjectAccess(
+                    project_id,
+                    userId,
+                    userEmail,
+                );
+                if (!access.ok)
+                    return void res
+                        .status(404)
+                        .json({ detail: "Project not found" });
+            }
+            const newChat = (
+                await db
+                    .insert(chats)
+                    .values({ userId, projectId: project_id ?? null })
+                    .returning({ id: chats.id, title: chats.title })
+            )[0];
+            if (!newChat) {
+                console.error("[chat/stream] failed to create chat");
+                return void res
+                    .status(500)
+                    .json({ detail: "Failed to create chat" });
+            }
+            chatId = newChat.id as string;
+            chatTitle = newChat.title ?? null;
+        }
+
+        console.log("[chat/stream] resolved chatId", chatId);
+
+        const lastUser = [...messages].reverse().find((m) => m.role === "user");
+        if (lastUser) {
+            await db.insert(chatMessages).values({
+                chatId: chatId,
+                role: "user",
+                content: lastUser.content as any,
+                files: (lastUser.files ?? null) as any,
+            });
+        }
+
+        const { docIndex, docStore } = await buildDocContext(
+            messages,
             userId,
-            db,
-            write,
-            workflowStore,
-            model,
-            apiKeys,
-            projectId: project_id ?? null,
+            undefined,
+            chatId,
+        );
+        const docAvailability = Object.entries(docIndex).map(([doc_id, info]) => ({
+            doc_id,
+            filename: info.filename,
+        }));
+        const enrichedMessages = await enrichWithPriorEvents(
+            messages,
+            chatId,
+            undefined,
+            docIndex,
+        );
+        const apiMessages = buildMessages(enrichedMessages, docAvailability);
+
+        const workflowStore = await buildWorkflowStore(userId, userEmail);
+
+        console.log("[chat/stream] starting LLM stream", {
+            apiMessageCount: apiMessages.length,
+            docCount: Object.keys(docIndex).length,
+            workflowCount: Object.keys(workflowStore).length,
         });
 
-        console.log("[chat/stream] LLM stream finished", {
-            fullTextLen: fullText?.length ?? 0,
-            eventCount: events?.length ?? 0,
-        });
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders();
 
-        const annotations = extractAnnotations(fullText, docIndex, events);
-        await db.from("chat_messages").insert({
-            chat_id: chatId,
-            role: "assistant",
-            content: events.length ? events : null,
-            annotations: annotations.length ? annotations : null,
-        });
+        const write = (line: string) => res.write(line);
 
-        if (!chatTitle && lastUser?.content) {
-            await db
-                .from("chats")
-                .update({ title: lastUser.content.slice(0, 120) })
-                .eq("id", chatId);
+        const apiKeys = await getUserApiKeys(userId);
+
+        try {
+            write(`data: ${JSON.stringify({ type: "chat_id", chatId })}\n\n`);
+
+            const { fullText, events } = await runLLMStream({
+                apiMessages,
+                docStore,
+                docIndex,
+                userId,
+                write,
+                workflowStore,
+                model,
+                apiKeys,
+                projectId: project_id ?? null,
+            });
+
+            console.log("[chat/stream] LLM stream finished", {
+                fullTextLen: fullText?.length ?? 0,
+                eventCount: events?.length ?? 0,
+            });
+
+            const annotations = extractAnnotations(fullText, docIndex, events);
+            await db.insert(chatMessages).values({
+                chatId: chatId,
+                role: "assistant",
+                content: (events.length ? events : null) as any,
+                annotations: (annotations.length ? annotations : null) as any,
+            });
+
+            if (!chatTitle && lastUser?.content) {
+                await db
+                    .update(chats)
+                    .set({ title: (lastUser.content as string).slice(0, 120) })
+                    .where(eq(chats.id, chatId));
+            }
+        } catch (err) {
+            console.error("[chat/stream] error:", err);
+            try {
+                write(
+                    `data: ${JSON.stringify({ type: "error", message: "Stream error" })}\n\n`,
+                );
+                write("data: [DONE]\n\n");
+            } catch {
+                /* ignore */
+            }
+        } finally {
+            res.end();
         }
     } catch (err) {
-        console.error("[chat/stream] error:", err);
-        try {
-            write(
-                `data: ${JSON.stringify({ type: "error", message: "Stream error" })}\n\n`,
-            );
-            write("data: [DONE]\n\n");
-        } catch {
-            /* ignore */
+        console.error("[chat/stream] outer error:", err);
+        if (!res.headersSent) {
+            res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
         }
-    } finally {
-        res.end();
     }
 });
