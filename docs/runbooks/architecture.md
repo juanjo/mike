@@ -5,7 +5,7 @@
 - **Frontend:** Next.js 16 (App Router), React 19, Tailwind v4. Auth.js v5 (`next-auth@5`) provides Credentials login; the session is a JWT inside an httpOnly cookie (`authjs.session-token`).
 - **Backend:** Express 4, TypeScript, `tsx watch` in dev. Drizzle ORM (`drizzle-orm` over `postgres-js`).
 - **Database:** Postgres 16 (Docker, host port `54322`).
-- **Storage:** S3-compatible (Cloudflare R2 in production).
+- **Storage:** S3-compatible. MinIO via Docker locally; Cloudflare R2 in production. Same `backend/src/lib/storage.ts` code path in both — see [ADR-0002](../adr/0002-minio-for-local-s3-storage.md).
 - **LLMs:** Anthropic, Google GenAI, OpenRouter.
 
 ## Authenticated request flow
@@ -49,6 +49,7 @@ In production, frontend and backend MUST share an origin (reverse proxy or singl
 | `routes/<resource>.ts` | One Express router per resource (projects, chat, documents, workflows, tabular, user, downloads, projectChat) |
 | `lib/access.ts` | Authorization helpers (project / doc / review access checks) |
 | `lib/users.ts` | User-listing helper (replaces Supabase `auth.admin.listUsers`) |
+| `lib/storage.ts` | S3-compatible client + key/path helpers + signed-URL generation |
 | `lib/chatTools.ts` | Assistant tool implementations |
 | `lib/documentVersions.ts` | DOCX/PDF version lifecycle |
 | `lib/llm/` | LLM provider dispatcher (Anthropic, Gemini) |

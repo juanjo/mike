@@ -12,3 +12,4 @@ Short documents that capture significant architectural choices, the alternatives
 ## Index
 
 - [ADR-0001: Replace Supabase with local Postgres + Auth.js + Drizzle](0001-replace-supabase-with-local-postgres-and-authjs.md) — Accepted (2026-05-08)
+- [ADR-0002: Use MinIO for local S3-compatible object storage](0002-minio-for-local-s3-storage.md) — Accepted (2026-05-08)

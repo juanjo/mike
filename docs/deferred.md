@@ -13,6 +13,10 @@ These must be addressed before deploying to a non-dev environment.
 
 ## Code quality / consistency
 
+- **Pin MinIO image tags.** `docker-compose.yml` uses `minio/minio:latest` and `minio/mc:latest`. MinIO has had breaking releases (e.g. data-volume reformat in 2022-10). Pin both to a dated `RELEASE.YYYY-MM-DDTHH-MM-SSZ` tag and bump deliberately.
+- **Rename `R2_*` env vars to `S3_*`.** The vars now drive any S3-compatible provider (MinIO locally, R2 in prod, AWS S3 / DO Spaces possible). The `R2_` prefix is misleading. Defer until an actual provider swap is on the table — touches `backend/src/lib/storage.ts`, three env files, the README, ADR-0002, and any deployment configs. See ADR-0002.
+- **Frontend lint baseline is broken.** `npm run lint --prefix frontend` reports 38 errors / 69 warnings, none introduced by current work. Categories: `react-hooks/set-state-in-effect` (15, real architectural concerns), `no-explicit-any` (13), `no-unused-vars` (55), `exhaustive-deps` (11), and minor others. The `set-state-in-effect` ones in particular are pre-existing patterns that need testing per file before "fixing."
+- **Frontend Next.js peer-dep conflict.** `frontend/package.json` pins `next@16.0.3` but `@opennextjs/cloudflare@1.18.0` requires `next ~16.0.11+`. `npm install` only succeeds with `--legacy-peer-deps`. Bump Next.js to ~16.0.11 (or pin opennextjs to a compatible version) and remove the flag dependency.
 - **Mapper extraction.** `chatToWire`, `docToWire`, etc. are duplicated across `routes/projects.ts`, `routes/chat.ts`, and `routes/tabular.ts`. Extract to `backend/src/lib/wireMappers.ts`.
 - **Schema as a shared package.** `frontend/src/lib/schema.ts` is currently a file copy of `backend/src/db/schema.ts`. The `check-schema` npm script verifies they match. A shared workspace package would eliminate the duplication.
 - **CI hookup of `check-schema`.** The script exists and passes locally; it isn't wired into any CI pipeline yet.

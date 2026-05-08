@@ -5,22 +5,25 @@ How to set up and run Mike locally.
 ## Prerequisites
 
 - Node 20+ and npm.
-- Docker (for Postgres). Docker Desktop or Colima both work.
+- Docker (for Postgres and MinIO). Docker Desktop or Colima both work.
 - LibreOffice on the host (DOC/DOCX → PDF conversion via `libreoffice-convert`).
 - API keys for at least one LLM provider (Anthropic, Google, or OpenRouter).
-- An S3-compatible object-storage account (e.g. Cloudflare R2).
+
+Object storage no longer requires an external account — `docker compose` brings up MinIO and auto-creates the `mike` bucket. See [ADR-0002](../adr/0002-minio-for-local-s3-storage.md).
 
 ## First-run setup
 
-1. **Start Postgres.**
+1. **Start Postgres and MinIO.**
    ```bash
    docker compose up -d
    ```
-   Container `mike-postgres` listens on host port `54322`. Verify health:
+   Three services come up: `mike-postgres` (port `54322`), `mike-minio` (S3 API on `9000`, web console on `9001`), and a one-shot `mike-minio-init` sidecar that creates the `mike` bucket and exits 0. Verify:
    ```bash
-   docker compose ps postgres
+   docker compose ps -a
    ```
-   Status should be `healthy`.
+   `mike-postgres` and `mike-minio` should be `healthy`; `mike-minio-init` should be `Exited (0)` (success).
+
+   MinIO web console: <http://localhost:9001> (login `minioadmin` / `minioadmin`).
 
 2. **Install backend deps and apply the schema.**
    ```bash
@@ -41,10 +44,11 @@ How to set up and run Mike locally.
    ```
    Save the output; you will paste the same value into both env files.
 
-5. **Create `backend/.env`** by copying `backend/.env.example`. Fill in:
-   - `DATABASE_URL=postgresql://mike:mike@localhost:54322/mike`
+5. **Create `backend/.env`** by copying `backend/.env.example`. The defaults work as-is for local development (Postgres + MinIO + bucket `mike`). You only need to fill in:
    - `AUTH_SECRET=<value from step 4>`
-   - R2/S3 credentials and LLM provider keys.
+   - LLM provider keys (Anthropic / Google / OpenRouter / Resend).
+
+   The pre-populated `R2_*` block points at the local MinIO from step 1. To talk to a real R2 bucket instead, replace the values; the storage code is provider-agnostic (see [ADR-0002](../adr/0002-minio-for-local-s3-storage.md)).
 
 6. **Create `frontend/.env.local`** by copying `frontend/.env.local.example`. Fill in:
    - `DATABASE_URL=postgresql://mike:mike@localhost:54322/mike`
