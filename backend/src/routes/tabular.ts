@@ -1,6 +1,5 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
 import { listAllUsers } from "../lib/users";
 import { downloadFile } from "../lib/storage";
 import { loadActiveVersion } from "../lib/documentVersions";
@@ -18,6 +17,83 @@ import {
     ensureReviewAccess,
     listAccessibleProjectIds,
 } from "../lib/access";
+import { db } from "../db/client";
+import {
+    tabularReviews,
+    tabularReviewChats,
+    tabularReviewChatMessages,
+    tabularCells,
+    documents,
+    userProfiles,
+} from "../db/schema";
+import { eq, and, inArray, ne, desc, asc, sql } from "drizzle-orm";
+
+// ---------------------------------------------------------------------------
+// Wire-shape helpers — Drizzle returns camelCase; API consumers expect snake_case
+// ---------------------------------------------------------------------------
+
+type TabularReviewRow = typeof tabularReviews.$inferSelect;
+type TabularCellRow = typeof tabularCells.$inferSelect;
+type TabularReviewChatRow = typeof tabularReviewChats.$inferSelect;
+type TabularReviewChatMessageRow = typeof tabularReviewChatMessages.$inferSelect;
+
+function tabularReviewToWire(r: TabularReviewRow) {
+    return {
+        id: r.id,
+        user_id: r.userId,
+        project_id: r.projectId ?? null,
+        title: r.title ?? null,
+        columns_config: r.columnsConfig ?? null,
+        workflow_id: r.workflowId ?? null,
+        practice: r.practice ?? null,
+        shared_with: r.sharedWith ?? [],
+        created_at: r.createdAt,
+        updated_at: r.updatedAt,
+    };
+}
+
+function cellToWire(c: TabularCellRow) {
+    return {
+        id: c.id,
+        review_id: c.reviewId,
+        document_id: c.documentId,
+        column_index: c.columnIndex,
+        content: c.content ?? null,
+        status: c.status,
+        created_at: c.createdAt,
+    };
+}
+
+function chatToWire(c: TabularReviewChatRow) {
+    return {
+        id: c.id,
+        review_id: c.reviewId,
+        user_id: c.userId,
+        title: c.title ?? null,
+        created_at: c.createdAt,
+        updated_at: c.updatedAt,
+    };
+}
+
+function chatMessageToWire(m: TabularReviewChatMessageRow) {
+    return {
+        id: m.id,
+        chat_id: m.chatId,
+        role: m.role,
+        content: m.content ?? null,
+        annotations: m.annotations ?? null,
+        created_at: m.createdAt,
+    };
+}
+
+/** Reshape a Drizzle tabularReviews row for lib/access helpers (need snake_case). */
+function reviewForAccess(r: Pick<TabularReviewRow, "userId" | "projectId" | "sharedWith">) {
+    return {
+        user_id: r.userId,
+        project_id: r.projectId ?? null,
+        shared_with: Array.isArray(r.sharedWith) ? (r.sharedWith as string[]) : null,
+    };
+}
 
 function formatPromptSuffix(format?: string, tags?: string[]): string {
     switch (format) {
@@ -48,178 +124,165 @@ export const tabularRouter = Router();
 
 // GET /tabular-review
 tabularRouter.get("/", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const db = createServerSupabase();
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
 
-    // Optional ?project_id= scopes results to a single project. Project-page
-    // callers pass it; the global tabular-reviews page omits it. We still
-    // enforce access via listAccessibleProjectIds so a stranger can't request
-    // an arbitrary project_id.
-    const projectIdFilter =
-        typeof req.query.project_id === "string" && req.query.project_id
-            ? (req.query.project_id as string)
-            : null;
+        // Optional ?project_id= scopes results to a single project. Project-page
+        // callers pass it; the global tabular-reviews page omits it. We still
+        // enforce access via listAccessibleProjectIds so a stranger can't request
+        // an arbitrary project_id.
+        const projectIdFilter =
+            typeof req.query.project_id === "string" && req.query.project_id
+                ? (req.query.project_id as string)
+                : null;
 
-    // Visible reviews = user's own + reviews in any accessible project.
-    const projectIds = await listAccessibleProjectIds(userId, userEmail, db);
+        // Visible reviews = user's own + reviews in any accessible project.
+        const projectIds = await listAccessibleProjectIds(userId, userEmail);
 
-    if (projectIdFilter && !projectIds.includes(projectIdFilter)) {
-        // No access to that project — also covers "project doesn't exist".
-        return void res.json([]);
-    }
+        if (projectIdFilter && !projectIds.includes(projectIdFilter)) {
+            // No access to that project — also covers "project doesn't exist".
+            return void res.json([]);
+        }
 
-    let ownQuery = db
-        .from("tabular_reviews")
-        .select("*")
-        .eq("user_id", userId)
-        .order("created_at", { ascending: false });
-    if (projectIdFilter) ownQuery = ownQuery.eq("project_id", projectIdFilter);
+        const sharedProjectIds = projectIdFilter ? [projectIdFilter] : projectIds;
 
-    const sharedProjectIds = projectIdFilter ? [projectIdFilter] : projectIds;
-    // Three sources to merge:
-    //  - own:           reviews this user created
-    //  - sharedProj:    reviews in a project the user has access to
-    //  - sharedDirect:  standalone reviews (project_id null) where the
-    //                   user's email is in tabular_reviews.shared_with
-    const [
-        { data: own, error: ownErr },
-        { data: shared, error: sharedErr },
-        { data: sharedDirect, error: sharedDirectErr },
-    ] = await Promise.all([
-        ownQuery,
-        sharedProjectIds.length > 0
-            ? db
-                  .from("tabular_reviews")
-                  .select("*")
-                  .in("project_id", sharedProjectIds)
-                  .neq("user_id", userId)
-                  .order("created_at", { ascending: false })
-            : Promise.resolve({
-                  data: [] as Record<string, unknown>[],
-                  error: null,
-              }),
-        // Skip the direct-share lookup when the caller is filtering to a
-        // specific project — direct shares are inherently project-id-null.
-        userEmail && !projectIdFilter
-            ? db
-                  .from("tabular_reviews")
-                  .select("*")
-                  .contains("shared_with", JSON.stringify([userEmail]))
-                  .neq("user_id", userId)
-                  .order("created_at", { ascending: false })
-            : Promise.resolve({
-                  data: [] as Record<string, unknown>[],
-                  error: null,
-              }),
-    ]);
-    if (ownErr) return void res.status(500).json({ detail: ownErr.message });
-    // Don't fail the whole list when an auxiliary share query errors — most
-    // commonly the tabular_reviews.shared_with column hasn't been migrated
-    // yet. Log and continue so the user still sees their own reviews.
-    if (sharedErr)
-        console.warn(
-            "[tabular] shared-by-project query failed:",
-            sharedErr.message,
-        );
-    if (sharedDirectErr)
-        console.warn(
-            "[tabular] shared-by-email query failed:",
-            sharedDirectErr.message,
-        );
-    const seen = new Set<string>();
-    const reviews: Record<string, unknown>[] = [];
-    for (const r of [
-        ...(own ?? []),
-        ...(shared ?? []),
-        ...(sharedDirect ?? []),
-    ]) {
-        const id = (r as { id: string }).id;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        reviews.push(r as Record<string, unknown>);
-    }
+        // Three sources to merge:
+        //  - own:           reviews this user created
+        //  - sharedProj:    reviews in a project the user has access to
+        //  - sharedDirect:  standalone reviews (project_id null) where the
+        //                   user's email is in tabular_reviews.shared_with
+        const [ownRows, sharedRows, sharedDirectRows] = await Promise.all([
+            projectIdFilter
+                ? db
+                      .select()
+                      .from(tabularReviews)
+                      .where(
+                          and(
+                              eq(tabularReviews.userId, userId),
+                              eq(tabularReviews.projectId, projectIdFilter),
+                          ),
+                      )
+                      .orderBy(desc(tabularReviews.createdAt))
+                : db
+                      .select()
+                      .from(tabularReviews)
+                      .where(eq(tabularReviews.userId, userId))
+                      .orderBy(desc(tabularReviews.createdAt)),
+            sharedProjectIds.length > 0
+                ? db
+                      .select()
+                      .from(tabularReviews)
+                      .where(
+                          and(
+                              inArray(tabularReviews.projectId, sharedProjectIds),
+                              ne(tabularReviews.userId, userId),
+                          ),
+                      )
+                      .orderBy(desc(tabularReviews.createdAt))
+                : Promise.resolve([] as TabularReviewRow[]),
+            // Skip the direct-share lookup when the caller is filtering to a
+            // specific project — direct shares are inherently project-id-null.
+            userEmail && !projectIdFilter
+                ? db
+                      .select()
+                      .from(tabularReviews)
+                      .where(
+                          and(
+                              sql`${tabularReviews.sharedWith} @> ${JSON.stringify([userEmail])}::jsonb`,
+                              ne(tabularReviews.userId, userId),
+                          ),
+                      )
+                      .orderBy(desc(tabularReviews.createdAt))
+                : Promise.resolve([] as TabularReviewRow[]),
+        ]);
 
-    // Fetch distinct document counts per review
-    const reviewIds = reviews.map((r) => (r as { id: string }).id);
-    let docCounts: Record<string, number> = {};
-    if (reviewIds.length > 0) {
-        const { data: cells } = await db
-            .from("tabular_cells")
-            .select("review_id, document_id")
-            .in("review_id", reviewIds);
-        if (cells) {
-            const seen = new Set<string>();
+        const seen = new Set<string>();
+        const reviews: TabularReviewRow[] = [];
+        for (const r of [...ownRows, ...sharedRows, ...sharedDirectRows]) {
+            if (seen.has(r.id)) continue;
+            seen.add(r.id);
+            reviews.push(r);
+        }
+
+        // Fetch distinct document counts per review
+        const reviewIds = reviews.map((r) => r.id);
+        let docCounts: Record<string, number> = {};
+        if (reviewIds.length > 0) {
+            const cells = await db
+                .select({ reviewId: tabularCells.reviewId, documentId: tabularCells.documentId })
+                .from(tabularCells)
+                .where(inArray(tabularCells.reviewId, reviewIds));
+            const seenKeys = new Set<string>();
             for (const cell of cells) {
-                const key = `${cell.review_id}:${cell.document_id}`;
-                if (!seen.has(key)) {
-                    seen.add(key);
-                    docCounts[cell.review_id] =
-                        (docCounts[cell.review_id] ?? 0) + 1;
+                const key = `${cell.reviewId}:${cell.documentId}`;
+                if (!seenKeys.has(key)) {
+                    seenKeys.add(key);
+                    docCounts[cell.reviewId] = (docCounts[cell.reviewId] ?? 0) + 1;
                 }
             }
         }
-    }
 
-    res.json(
-        reviews.map((r) => {
-            const id = (r as { id: string }).id;
-            return { ...r, document_count: docCounts[id] ?? 0 };
-        }),
-    );
+        res.json(
+            reviews.map((r) => ({
+                ...tabularReviewToWire(r),
+                document_count: docCounts[r.id] ?? 0,
+            })),
+        );
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // POST /tabular-review
 tabularRouter.post("/", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { title, document_ids, columns_config, workflow_id, project_id } =
-        req.body as {
-            title?: string;
-            document_ids: string[];
-            columns_config: { index: number; name: string; prompt: string }[];
-            workflow_id?: string;
-            project_id?: string;
-        };
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { title, document_ids, columns_config, workflow_id, project_id } =
+            req.body as {
+                title?: string;
+                document_ids: string[];
+                columns_config: { index: number; name: string; prompt: string }[];
+                workflow_id?: string;
+                project_id?: string;
+            };
 
-    const db = createServerSupabase();
-    if (project_id) {
-        const access = await checkProjectAccess(
-            project_id,
-            userId,
-            userEmail,
-            db,
+        if (project_id) {
+            const access = await checkProjectAccess(project_id, userId, userEmail);
+            if (!access.ok)
+                return void res.status(404).json({ detail: "Project not found" });
+        }
+
+        const review = (
+            await db
+                .insert(tabularReviews)
+                .values({
+                    userId,
+                    title: title ?? null,
+                    columnsConfig: columns_config,
+                    projectId: project_id ?? null,
+                    workflowId: workflow_id ?? null,
+                })
+                .returning()
+        )[0];
+        if (!review)
+            return void res.status(500).json({ detail: "Failed to create review" });
+
+        const cells = document_ids.flatMap((docId) =>
+            columns_config.map((col) => ({
+                reviewId: review.id,
+                documentId: docId,
+                columnIndex: col.index,
+                status: "pending",
+            })),
         );
-        if (!access.ok)
-            return void res.status(404).json({ detail: "Project not found" });
+        if (cells.length) await db.insert(tabularCells).values(cells);
+
+        res.status(201).json(tabularReviewToWire(review));
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
     }
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .insert({
-            user_id: userId,
-            title: title ?? null,
-            columns_config,
-            project_id: project_id ?? null,
-            workflow_id: workflow_id ?? null,
-        })
-        .select("*")
-        .single();
-    if (error || !review)
-        return void res
-            .status(500)
-            .json({ detail: error?.message ?? "Failed to create review" });
-
-    const cells = document_ids.flatMap((docId) =>
-        columns_config.map((col) => ({
-            review_id: review.id,
-            document_id: docId,
-            column_index: col.index,
-            status: "pending",
-        })),
-    );
-    if (cells.length) await db.from("tabular_cells").insert(cells);
-
-    res.status(201).json(review);
 });
 
 // POST /tabular-review/prompt (must come before /:reviewId routes)
@@ -295,46 +358,67 @@ tabularRouter.post("/prompt", requireAuth, async (req, res) => {
 
 // GET /tabular-review/:reviewId
 tabularRouter.get("/:reviewId", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { reviewId } = req.params;
-    const db = createServerSupabase();
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { reviewId } = req.params;
 
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .select("*")
-        .eq("id", reviewId)
-        .single();
-    if (error || !review)
-        return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok)
-        return void res.status(404).json({ detail: "Review not found" });
+        const review = (
+            await db
+                .select()
+                .from(tabularReviews)
+                .where(eq(tabularReviews.id, reviewId))
+                .limit(1)
+        )[0];
+        if (!review)
+            return void res.status(404).json({ detail: "Review not found" });
+        const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+        if (!access.ok)
+            return void res.status(404).json({ detail: "Review not found" });
 
-    const { data: cells } = await db
-        .from("tabular_cells")
-        .select("*")
-        .eq("review_id", reviewId);
-    const docIds = [...new Set((cells ?? []).map((c) => c.document_id))];
-    const docsResult =
-        docIds.length > 0
-            ? await db.from("documents").select("*").in("id", docIds)
-            : review.project_id
-              ? await db
-                    .from("documents")
-                    .select("*")
-                    .eq("project_id", review.project_id)
-                    .order("created_at", { ascending: true })
-              : { data: [] as Record<string, unknown>[] };
+        const cells = await db
+            .select()
+            .from(tabularCells)
+            .where(eq(tabularCells.reviewId, reviewId));
 
-    res.json({
-        review: { ...review, is_owner: access.isOwner },
-        cells: (cells ?? []).map((cell) => ({
-            ...cell,
-            content: parseCellContent(cell.content),
-        })),
-        documents: docsResult.data ?? [],
-    });
+        const docIds = [...new Set(cells.map((c) => c.documentId))];
+        let docsRows: (typeof documents.$inferSelect)[] = [];
+        if (docIds.length > 0) {
+            docsRows = await db
+                .select()
+                .from(documents)
+                .where(inArray(documents.id, docIds));
+        } else if (review.projectId) {
+            docsRows = await db
+                .select()
+                .from(documents)
+                .where(eq(documents.projectId, review.projectId))
+                .orderBy(asc(documents.createdAt));
+        }
+
+        res.json({
+            review: { ...tabularReviewToWire(review), is_owner: access.isOwner },
+            cells: cells.map((cell) => ({
+                ...cellToWire(cell),
+                content: parseCellContent(cell.content),
+            })),
+            documents: docsRows.map((d) => ({
+                id: d.id,
+                project_id: d.projectId ?? null,
+                user_id: d.userId,
+                filename: d.filename,
+                file_type: d.fileType ?? null,
+                size_bytes: d.sizeBytes,
+                page_count: d.pageCount ?? null,
+                status: d.status,
+                folder_id: d.folderId ?? null,
+                created_at: d.createdAt,
+                updated_at: d.updatedAt,
+            })),
+        });
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // GET /tabular-review/:reviewId/people
@@ -342,275 +426,290 @@ tabularRouter.get("/:reviewId", requireAuth, async (req, res) => {
 // /projects/:id/people. Used by the standalone TR detail page's People
 // modal so the roster can show display_names alongside emails.
 tabularRouter.get("/:reviewId/people", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { reviewId } = req.params;
-    const db = createServerSupabase();
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { reviewId } = req.params;
 
-    const { data: review } = await db
-        .from("tabular_reviews")
-        .select("id, user_id, project_id, shared_with")
-        .eq("id", reviewId)
-        .single();
-    if (!review)
-        return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok)
-        return void res.status(404).json({ detail: "Review not found" });
+        const review = (
+            await db
+                .select({
+                    id: tabularReviews.id,
+                    userId: tabularReviews.userId,
+                    projectId: tabularReviews.projectId,
+                    sharedWith: tabularReviews.sharedWith,
+                })
+                .from(tabularReviews)
+                .where(eq(tabularReviews.id, reviewId))
+                .limit(1)
+        )[0];
+        if (!review)
+            return void res.status(404).json({ detail: "Review not found" });
+        const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+        if (!access.ok)
+            return void res.status(404).json({ detail: "Review not found" });
 
-    const sharedWith: string[] = (
-        Array.isArray(review.shared_with)
-            ? (review.shared_with as string[])
-            : []
-    ).map((e) => (e ?? "").toLowerCase());
+        const sharedWith: string[] = (
+            Array.isArray(review.sharedWith)
+                ? (review.sharedWith as string[])
+                : []
+        ).map((e) => (e ?? "").toLowerCase());
 
-    // Same pattern as /projects/:id/people: walk users to map emails
-    // to user_ids, then pull display_names from user_profiles by user_id.
-    const allUsers = await listAllUsers();
-    const userByEmail = new Map<string, { id: string; email: string }>();
-    const userById = new Map<string, { id: string; email: string }>();
-    for (const u of allUsers) {
-        if (!u.email) continue;
-        const lower = u.email.toLowerCase();
-        userByEmail.set(lower, { id: u.id, email: u.email });
-        userById.set(u.id, { id: u.id, email: u.email });
-    }
-
-    const memberUserIds: string[] = [];
-    for (const email of sharedWith) {
-        const u = userByEmail.get(email);
-        if (u) memberUserIds.push(u.id);
-    }
-
-    const profileIds = [review.user_id as string, ...memberUserIds].filter(
-        (x, i, arr) => arr.indexOf(x) === i,
-    );
-
-    const profileByUserId = new Map<string, string | null>();
-    if (profileIds.length > 0) {
-        const { data: profiles } = await db
-            .from("user_profiles")
-            .select("user_id, display_name")
-            .in("user_id", profileIds);
-        for (const p of profiles ?? []) {
-            profileByUserId.set(
-                p.user_id as string,
-                (p.display_name as string | null) ?? null,
-            );
+        // Same pattern as /projects/:id/people: walk users to map emails
+        // to user_ids, then pull display_names from user_profiles by user_id.
+        const allUsers = await listAllUsers();
+        const userByEmail = new Map<string, { id: string; email: string }>();
+        const userById = new Map<string, { id: string; email: string }>();
+        for (const u of allUsers) {
+            if (!u.email) continue;
+            const lower = u.email.toLowerCase();
+            userByEmail.set(lower, { id: u.id, email: u.email });
+            userById.set(u.id, { id: u.id, email: u.email });
         }
-    }
 
-    const ownerInfo = userById.get(review.user_id as string);
-    res.json({
-        owner: {
-            user_id: review.user_id,
-            email: ownerInfo?.email ?? null,
-            display_name: profileByUserId.get(review.user_id as string) ?? null,
-        },
-        members: sharedWith.map((email) => {
+        const memberUserIds: string[] = [];
+        for (const email of sharedWith) {
             const u = userByEmail.get(email);
-            const display_name = u ? (profileByUserId.get(u.id) ?? null) : null;
-            return { email, display_name };
-        }),
-    });
+            if (u) memberUserIds.push(u.id);
+        }
+
+        const profileIds = [review.userId, ...memberUserIds].filter(
+            (x, i, arr) => arr.indexOf(x) === i,
+        );
+
+        const profileByUserId = new Map<string, string | null>();
+        if (profileIds.length > 0) {
+            const profiles = await db
+                .select({ userId: userProfiles.userId, displayName: userProfiles.displayName })
+                .from(userProfiles)
+                .where(inArray(userProfiles.userId, profileIds));
+            for (const p of profiles) {
+                profileByUserId.set(p.userId, p.displayName ?? null);
+            }
+        }
+
+        const ownerInfo = userById.get(review.userId);
+        res.json({
+            owner: {
+                user_id: review.userId,
+                email: ownerInfo?.email ?? null,
+                display_name: profileByUserId.get(review.userId) ?? null,
+            },
+            members: sharedWith.map((email) => {
+                const u = userByEmail.get(email);
+                const display_name = u ? (profileByUserId.get(u.id) ?? null) : null;
+                return { email, display_name };
+            }),
+        });
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // PATCH /tabular-review/:reviewId
 tabularRouter.patch("/:reviewId", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { reviewId } = req.params;
-    const updates: Record<string, unknown> = {};
-    if (req.body.title != null) updates.title = req.body.title;
-    if (req.body.columns_config != null)
-        updates.columns_config = req.body.columns_config;
-    if (req.body.project_id !== undefined)
-        updates.project_id = req.body.project_id;
-    // shared_with edits are owner-only — gated below after we know who's
-    // making the call. Normalize lowercase + dedupe + drop empties.
-    let sharedWithUpdate: string[] | undefined;
-    if (Array.isArray(req.body.shared_with)) {
-        const seen = new Set<string>();
-        const cleaned: string[] = [];
-        for (const raw of req.body.shared_with) {
-            if (typeof raw !== "string") continue;
-            const e = raw.trim().toLowerCase();
-            if (!e || seen.has(e)) continue;
-            seen.add(e);
-            cleaned.push(e);
-        }
-        sharedWithUpdate = cleaned;
-    }
-    updates.updated_at = new Date().toISOString();
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { reviewId } = req.params;
 
-    const db = createServerSupabase();
-    const { data: existingReview, error: reviewError } = await db
-        .from("tabular_reviews")
-        .select("*")
-        .eq("id", reviewId)
-        .single();
-    if (reviewError || !existingReview)
-        return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(
-        existingReview,
-        userId,
-        userEmail,
-        db,
-    );
-    if (!access.ok)
-        return void res.status(404).json({ detail: "Review not found" });
-    if (sharedWithUpdate !== undefined) {
-        if (!access.isOwner)
-            return void res
-                .status(403)
-                .json({ detail: "Only the review owner can change sharing" });
-        updates.shared_with = sharedWithUpdate;
-    }
-
-    const { data: updatedReview, error: updateError } = await db
-        .from("tabular_reviews")
-        .update(updates)
-        .eq("id", reviewId)
-        .select("*")
-        .single();
-    if (updateError || !updatedReview)
-        return void res.status(500).json({
-            detail: updateError?.message ?? "Failed to update review",
-        });
-
-    if (
-        Array.isArray(req.body.columns_config) ||
-        Array.isArray(req.body.document_ids)
-    ) {
-        const { data: existingCells } = await db
-            .from("tabular_cells")
-            .select("document_id,column_index")
-            .eq("review_id", reviewId);
-        const existingKeys = new Set(
-            (existingCells ?? []).map(
-                (cell) => `${cell.document_id}:${cell.column_index}`,
-            ),
-        );
-
-        let documentIds: string[];
-
-        if (Array.isArray(req.body.document_ids)) {
-            // document_ids is the new source of truth — delete removed docs' cells
-            const newDocIds = req.body.document_ids as string[];
-            const existingDocIds = (existingCells ?? []).map(
-                (cell) => cell.document_id,
-            );
-            const removedDocIds = existingDocIds.filter(
-                (id) => !newDocIds.includes(id),
-            );
-
-            if (removedDocIds.length > 0) {
-                const { error: deleteError } = await db
-                    .from("tabular_cells")
-                    .delete()
-                    .eq("review_id", reviewId)
-                    .in("document_id", removedDocIds);
-                if (deleteError)
-                    return void res
-                        .status(500)
-                        .json({ detail: deleteError.message });
+        const updateSet: Partial<typeof tabularReviews.$inferInsert> = {};
+        if (req.body.title != null) updateSet.title = req.body.title;
+        if (req.body.columns_config != null)
+            updateSet.columnsConfig = req.body.columns_config;
+        if (req.body.project_id !== undefined)
+            updateSet.projectId = req.body.project_id;
+        // shared_with edits are owner-only — gated below after we know who's
+        // making the call. Normalize lowercase + dedupe + drop empties.
+        let sharedWithUpdate: string[] | undefined;
+        if (Array.isArray(req.body.shared_with)) {
+            const seen = new Set<string>();
+            const cleaned: string[] = [];
+            for (const raw of req.body.shared_with) {
+                if (typeof raw !== "string") continue;
+                const e = raw.trim().toLowerCase();
+                if (!e || seen.has(e)) continue;
+                seen.add(e);
+                cleaned.push(e);
             }
-
-            documentIds = newDocIds;
-        } else {
-            // No document change — derive from existing cells
-            documentIds = [
-                ...new Set(
-                    (existingCells ?? []).map((cell) => cell.document_id),
-                ),
-            ];
-            if (documentIds.length === 0 && existingReview.project_id) {
-                const { data: projectDocs } = await db
-                    .from("documents")
-                    .select("id")
-                    .eq("project_id", existingReview.project_id);
-                documentIds = (projectDocs ?? []).map((doc) => doc.id);
-            }
+            sharedWithUpdate = cleaned;
         }
+        updateSet.updatedAt = new Date().toISOString();
 
-        const activeColumns = Array.isArray(req.body.columns_config)
-            ? req.body.columns_config
-            : (updatedReview.columns_config ?? []);
-        const newCells = documentIds.flatMap((documentId) =>
-            activeColumns
-                .filter(
-                    (column: { index: number }) =>
-                        !existingKeys.has(`${documentId}:${column.index}`),
-                )
-                .map((column: { index: number }) => ({
-                    review_id: reviewId,
-                    document_id: documentId,
-                    column_index: column.index,
-                    status: "pending",
-                })),
-        );
-
-        if (newCells.length > 0) {
-            const { error: insertError } = await db
-                .from("tabular_cells")
-                .insert(newCells);
-            if (insertError)
+        const existingReview = (
+            await db
+                .select()
+                .from(tabularReviews)
+                .where(eq(tabularReviews.id, reviewId))
+                .limit(1)
+        )[0];
+        if (!existingReview)
+            return void res.status(404).json({ detail: "Review not found" });
+        const access = await ensureReviewAccess(reviewForAccess(existingReview), userId, userEmail);
+        if (!access.ok)
+            return void res.status(404).json({ detail: "Review not found" });
+        if (sharedWithUpdate !== undefined) {
+            if (!access.isOwner)
                 return void res
-                    .status(500)
-                    .json({ detail: insertError.message });
+                    .status(403)
+                    .json({ detail: "Only the review owner can change sharing" });
+            updateSet.sharedWith = sharedWithUpdate;
         }
-    }
 
-    res.json(updatedReview);
+        const updatedReview = (
+            await db
+                .update(tabularReviews)
+                .set(updateSet)
+                .where(eq(tabularReviews.id, reviewId))
+                .returning()
+        )[0];
+        if (!updatedReview)
+            return void res.status(500).json({ detail: "Failed to update review" });
+
+        if (
+            Array.isArray(req.body.columns_config) ||
+            Array.isArray(req.body.document_ids)
+        ) {
+            const existingCells = await db
+                .select({ documentId: tabularCells.documentId, columnIndex: tabularCells.columnIndex })
+                .from(tabularCells)
+                .where(eq(tabularCells.reviewId, reviewId));
+
+            const existingKeys = new Set(
+                existingCells.map(
+                    (cell) => `${cell.documentId}:${cell.columnIndex}`,
+                ),
+            );
+
+            let documentIds: string[];
+
+            if (Array.isArray(req.body.document_ids)) {
+                // document_ids is the new source of truth — delete removed docs' cells
+                const newDocIds = req.body.document_ids as string[];
+                const existingDocIds = existingCells.map((cell) => cell.documentId);
+                const removedDocIds = existingDocIds.filter(
+                    (id) => !newDocIds.includes(id),
+                );
+
+                if (removedDocIds.length > 0) {
+                    await db
+                        .delete(tabularCells)
+                        .where(
+                            and(
+                                eq(tabularCells.reviewId, reviewId),
+                                inArray(tabularCells.documentId, removedDocIds),
+                            ),
+                        );
+                }
+
+                documentIds = newDocIds;
+            } else {
+                // No document change — derive from existing cells
+                documentIds = [
+                    ...new Set(existingCells.map((cell) => cell.documentId)),
+                ];
+                if (documentIds.length === 0 && existingReview.projectId) {
+                    const projectDocs = await db
+                        .select({ id: documents.id })
+                        .from(documents)
+                        .where(eq(documents.projectId, existingReview.projectId));
+                    documentIds = projectDocs.map((doc) => doc.id);
+                }
+            }
+
+            const activeColumns = Array.isArray(req.body.columns_config)
+                ? req.body.columns_config
+                : ((updatedReview.columnsConfig ?? []) as { index: number }[]);
+            const newCells = documentIds.flatMap((documentId) =>
+                (activeColumns as { index: number }[])
+                    .filter(
+                        (column) =>
+                            !existingKeys.has(`${documentId}:${column.index}`),
+                    )
+                    .map((column) => ({
+                        reviewId,
+                        documentId,
+                        columnIndex: column.index,
+                        status: "pending",
+                    })),
+            );
+
+            if (newCells.length > 0) {
+                await db.insert(tabularCells).values(newCells);
+            }
+        }
+
+        res.json(tabularReviewToWire(updatedReview));
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // DELETE /tabular-review/:reviewId
 tabularRouter.delete("/:reviewId", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const { reviewId } = req.params;
-    const db = createServerSupabase();
-    const { error } = await db
-        .from("tabular_reviews")
-        .delete()
-        .eq("id", reviewId)
-        .eq("user_id", userId);
-    if (error) return void res.status(500).json({ detail: error.message });
-    res.status(204).send();
+    try {
+        const userId = res.locals.userId as string;
+        const { reviewId } = req.params;
+        await db
+            .delete(tabularReviews)
+            .where(
+                and(
+                    eq(tabularReviews.id, reviewId),
+                    eq(tabularReviews.userId, userId),
+                ),
+            );
+        res.status(204).send();
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // POST /tabular-review/:reviewId/clear-cells
 // Reset cells to an empty/pending state for the given document_ids. Does not
 // delete the rows — it blanks `content` and sets `status` back to "pending".
 tabularRouter.post("/:reviewId/clear-cells", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { reviewId } = req.params;
-    const { document_ids } = req.body as { document_ids?: string[] };
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { reviewId } = req.params;
+        const { document_ids } = req.body as { document_ids?: string[] };
 
-    if (!Array.isArray(document_ids) || document_ids.length === 0)
-        return void res
-            .status(400)
-            .json({ detail: "document_ids is required" });
+        if (!Array.isArray(document_ids) || document_ids.length === 0)
+            return void res
+                .status(400)
+                .json({ detail: "document_ids is required" });
 
-    const db = createServerSupabase();
-    const { data: review, error: reviewError } = await db
-        .from("tabular_reviews")
-        .select("id, user_id, project_id")
-        .eq("id", reviewId)
-        .single();
-    if (reviewError || !review)
-        return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok)
-        return void res.status(404).json({ detail: "Review not found" });
+        const review = (
+            await db
+                .select({
+                    id: tabularReviews.id,
+                    userId: tabularReviews.userId,
+                    projectId: tabularReviews.projectId,
+                    sharedWith: tabularReviews.sharedWith,
+                })
+                .from(tabularReviews)
+                .where(eq(tabularReviews.id, reviewId))
+                .limit(1)
+        )[0];
+        if (!review)
+            return void res.status(404).json({ detail: "Review not found" });
+        const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+        if (!access.ok)
+            return void res.status(404).json({ detail: "Review not found" });
 
-    const { error } = await db
-        .from("tabular_cells")
-        .update({ content: null, status: "pending" })
-        .eq("review_id", reviewId)
-        .in("document_id", document_ids);
-    if (error) return void res.status(500).json({ detail: error.message });
-    res.status(204).send();
+        await db
+            .update(tabularCells)
+            .set({ content: null, status: "pending" })
+            .where(
+                and(
+                    eq(tabularCells.reviewId, reviewId),
+                    inArray(tabularCells.documentId, document_ids),
+                ),
+            );
+        res.status(204).send();
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // POST /tabular-review/:reviewId/regenerate-cell
@@ -618,109 +717,129 @@ tabularRouter.post(
     "/:reviewId/regenerate-cell",
     requireAuth,
     async (req, res) => {
-        const userId = res.locals.userId as string;
-        const userEmail = res.locals.userEmail as string | undefined;
-        const { reviewId } = req.params;
-        const { document_id, column_index } = req.body as {
-            document_id: string;
-            column_index: number;
-        };
+        try {
+            const userId = res.locals.userId as string;
+            const userEmail = res.locals.userEmail as string | undefined;
+            const { reviewId } = req.params;
+            const { document_id, column_index } = req.body as {
+                document_id: string;
+                column_index: number;
+            };
 
-        if (!document_id || column_index == null)
-            return void res
-                .status(400)
-                .json({ detail: "document_id and column_index are required" });
+            if (!document_id || column_index == null)
+                return void res
+                    .status(400)
+                    .json({ detail: "document_id and column_index are required" });
 
-        const db = createServerSupabase();
-        const { data: review, error: reviewError } = await db
-            .from("tabular_reviews")
-            .select("*")
-            .eq("id", reviewId)
-            .single();
-        if (reviewError || !review)
-            return void res.status(404).json({ detail: "Review not found" });
-        const access = await ensureReviewAccess(review, userId, userEmail, db);
-        if (!access.ok)
-            return void res.status(404).json({ detail: "Review not found" });
+            const review = (
+                await db
+                    .select()
+                    .from(tabularReviews)
+                    .where(eq(tabularReviews.id, reviewId))
+                    .limit(1)
+            )[0];
+            if (!review)
+                return void res.status(404).json({ detail: "Review not found" });
+            const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+            if (!access.ok)
+                return void res.status(404).json({ detail: "Review not found" });
 
-        const column = (
-            review.columns_config as {
-                index: number;
-                name: string;
-                prompt: string;
-                format?: string;
-                tags?: string[];
-            }[]
-        ).find((c) => c.index === column_index);
-        if (!column)
-            return void res.status(400).json({ detail: "Column not found" });
+            const column = (
+                (review.columnsConfig ?? []) as {
+                    index: number;
+                    name: string;
+                    prompt: string;
+                    format?: string;
+                    tags?: string[];
+                }[]
+            ).find((c) => c.index === column_index);
+            if (!column)
+                return void res.status(400).json({ detail: "Column not found" });
 
-        const { data: doc } = await db
-            .from("documents")
-            .select("id, filename, file_type")
-            .eq("id", document_id)
-            .single();
-        if (!doc)
-            return void res.status(404).json({ detail: "Document not found" });
-        const docActive = await loadActiveVersion(document_id, db);
+            const doc = (
+                await db
+                    .select({
+                        id: documents.id,
+                        filename: documents.filename,
+                        fileType: documents.fileType,
+                    })
+                    .from(documents)
+                    .where(eq(documents.id, document_id))
+                    .limit(1)
+            )[0];
+            if (!doc)
+                return void res.status(404).json({ detail: "Document not found" });
+            const docActive = await loadActiveVersion(document_id);
 
-        await db
-            .from("tabular_cells")
-            .update({ status: "generating", content: null })
-            .eq("review_id", reviewId)
-            .eq("document_id", document_id)
-            .eq("column_index", column_index);
+            await db
+                .update(tabularCells)
+                .set({ status: "generating", content: null })
+                .where(
+                    and(
+                        eq(tabularCells.reviewId, reviewId),
+                        eq(tabularCells.documentId, document_id),
+                        eq(tabularCells.columnIndex, column_index),
+                    ),
+                );
 
-        let markdown = "";
-        if (docActive) {
-            const buf = await downloadFile(docActive.storage_path);
-            if (buf) {
-                try {
-                    markdown =
-                        (doc.file_type as string) === "pdf"
-                            ? await extractPdfMarkdown(buf)
-                            : await extractDocxMarkdown(buf);
-                } catch (err) {
-                    console.error(
-                        `[regenerate-cell] extraction error doc=${document_id}`,
-                        err,
-                    );
+            let markdown = "";
+            if (docActive) {
+                const buf = await downloadFile(docActive.storage_path);
+                if (buf) {
+                    try {
+                        markdown =
+                            doc.fileType === "pdf"
+                                ? await extractPdfMarkdown(buf)
+                                : await extractDocxMarkdown(buf);
+                    } catch (err) {
+                        console.error(
+                            `[regenerate-cell] extraction error doc=${document_id}`,
+                            err,
+                        );
+                    }
                 }
             }
-        }
 
-        const { tabular_model, api_keys } = await getUserModelSettings(
-            userId,
-            db,
-        );
-        const result = await queryGemini(
-            tabular_model,
-            doc.filename as string,
-            markdown,
-            column.prompt,
-            column.format,
-            column.tags,
-            api_keys,
-        );
+            const { tabular_model, api_keys } = await getUserModelSettings(userId);
+            const result = await queryGemini(
+                tabular_model,
+                doc.filename,
+                markdown,
+                column.prompt,
+                column.format,
+                column.tags,
+                api_keys,
+            );
 
-        if (!result) {
+            if (!result) {
+                await db
+                    .update(tabularCells)
+                    .set({ status: "error" })
+                    .where(
+                        and(
+                            eq(tabularCells.reviewId, reviewId),
+                            eq(tabularCells.documentId, document_id),
+                            eq(tabularCells.columnIndex, column_index),
+                        ),
+                    );
+                return void res.status(500).json({ detail: "Generation failed" });
+            }
+
             await db
-                .from("tabular_cells")
-                .update({ status: "error" })
-                .eq("review_id", reviewId)
-                .eq("document_id", document_id)
-                .eq("column_index", column_index);
-            return void res.status(500).json({ detail: "Generation failed" });
+                .update(tabularCells)
+                .set({ content: JSON.stringify(result), status: "done" })
+                .where(
+                    and(
+                        eq(tabularCells.reviewId, reviewId),
+                        eq(tabularCells.documentId, document_id),
+                        eq(tabularCells.columnIndex, column_index),
+                    ),
+                );
+
+            res.json(result);
+        } catch (err) {
+            res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
         }
-
-        await db
-            .from("tabular_cells")
-            .update({ content: JSON.stringify(result), status: "done" })
-            .eq("review_id", reviewId)
-            .eq("document_id", document_id)
-            .eq("column_index", column_index);
-
-        res.json(result);
     },
 );
 
@@ -729,16 +848,17 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { reviewId } = req.params;
-    const db = createServerSupabase();
 
-    const { data: review, error: reviewError } = await db
-        .from("tabular_reviews")
-        .select("*")
-        .eq("id", reviewId)
-        .single();
-    if (reviewError || !review)
+    const review = (
+        await db
+            .select()
+            .from(tabularReviews)
+            .where(eq(tabularReviews.id, reviewId))
+            .limit(1)
+    )[0];
+    if (!review)
         return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
+    const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
     if (!access.ok)
         return void res.status(404).json({ detail: "Review not found" });
 
@@ -748,36 +868,51 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
         prompt: string;
         format?: string;
         tags?: string[];
-    }[] = review.columns_config ?? [];
+    }[] = (review.columnsConfig ?? []) as {
+        index: number;
+        name: string;
+        prompt: string;
+        format?: string;
+        tags?: string[];
+    }[];
     if (columns.length === 0)
         return void res.status(400).json({ detail: "No columns configured" });
 
-    const { data: cells } = await db
-        .from("tabular_cells")
-        .select("*")
-        .eq("review_id", reviewId);
-    const cellMap = new Map<string, Record<string, unknown>>();
-    for (const cell of cells ?? [])
-        cellMap.set(`${cell.document_id}:${cell.column_index}`, cell);
+    const cells = await db
+        .select()
+        .from(tabularCells)
+        .where(eq(tabularCells.reviewId, reviewId));
 
-    const docIds = [...new Set((cells ?? []).map((c) => c.document_id))];
-    let docs: Record<string, unknown>[] = [];
+    const cellMap = new Map<string, TabularCellRow>();
+    for (const cell of cells)
+        cellMap.set(`${cell.documentId}:${cell.columnIndex}`, cell);
+
+    const docIds = [...new Set(cells.map((c) => c.documentId))];
+    let docs: { id: string; filename: string; fileType: string | null; pageCount: number | null }[] = [];
     if (docIds.length > 0) {
-        const { data } = await db
-            .from("documents")
-            .select("id, filename, file_type, page_count")
-            .in("id", docIds);
-        docs = data ?? [];
-    } else if (review.project_id) {
-        const { data } = await db
-            .from("documents")
-            .select("id, filename, file_type, page_count")
-            .eq("project_id", review.project_id)
-            .order("created_at", { ascending: true });
-        docs = data ?? [];
+        docs = await db
+            .select({
+                id: documents.id,
+                filename: documents.filename,
+                fileType: documents.fileType,
+                pageCount: documents.pageCount,
+            })
+            .from(documents)
+            .where(inArray(documents.id, docIds));
+    } else if (review.projectId) {
+        docs = await db
+            .select({
+                id: documents.id,
+                filename: documents.filename,
+                fileType: documents.fileType,
+                pageCount: documents.pageCount,
+            })
+            .from(documents)
+            .where(eq(documents.projectId, review.projectId))
+            .orderBy(asc(documents.createdAt));
     }
 
-    const { tabular_model, api_keys } = await getUserModelSettings(userId, db);
+    const { tabular_model, api_keys } = await getUserModelSettings(userId);
 
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
@@ -790,17 +925,17 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
     try {
         await Promise.all(
             docs.map(async (doc) => {
-                const docId = doc.id as string;
-                const filename = doc.filename as string;
+                const docId = doc.id;
+                const filename = doc.filename;
                 let markdown = "";
 
-                const active = await loadActiveVersion(docId, db);
+                const active = await loadActiveVersion(docId);
                 if (active) {
                     const buf = await downloadFile(active.storage_path);
                     if (buf) {
                         try {
                             markdown =
-                                (doc.file_type as string) === "pdf"
+                                doc.fileType === "pdf"
                                     ? await extractPdfMarkdown(buf)
                                     : await extractDocxMarkdown(buf);
                         } catch (err) {
@@ -827,14 +962,14 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
                     const existingCell = cellMap.get(`${docId}:${col.index}`);
                     if (existingCell) {
                         await db
-                            .from("tabular_cells")
-                            .update({ status: "generating", content: null })
-                            .eq("id", existingCell.id);
+                            .update(tabularCells)
+                            .set({ status: "generating", content: null })
+                            .where(eq(tabularCells.id, existingCell.id));
                     } else {
-                        await db.from("tabular_cells").insert({
-                            review_id: reviewId,
-                            document_id: docId,
-                            column_index: col.index,
+                        await db.insert(tabularCells).values({
+                            reviewId,
+                            documentId: docId,
+                            columnIndex: col.index,
                             status: "generating",
                         });
                     }
@@ -851,14 +986,18 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
                         async (columnIndex, result) => {
                             receivedColumns.add(columnIndex);
                             await db
-                                .from("tabular_cells")
-                                .update({
+                                .update(tabularCells)
+                                .set({
                                     content: JSON.stringify(result),
                                     status: "done",
                                 })
-                                .eq("review_id", reviewId)
-                                .eq("document_id", docId)
-                                .eq("column_index", columnIndex);
+                                .where(
+                                    and(
+                                        eq(tabularCells.reviewId, reviewId),
+                                        eq(tabularCells.documentId, docId),
+                                        eq(tabularCells.columnIndex, columnIndex),
+                                    ),
+                                );
                             write(
                                 `data: ${JSON.stringify({ type: "cell_update", document_id: docId, column_index: columnIndex, content: result, status: "done" })}\n\n`,
                             );
@@ -876,11 +1015,15 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
                 for (const col of columnsToProcess) {
                     if (!receivedColumns.has(col.index)) {
                         await db
-                            .from("tabular_cells")
-                            .update({ status: "error" })
-                            .eq("review_id", reviewId)
-                            .eq("document_id", docId)
-                            .eq("column_index", col.index);
+                            .update(tabularCells)
+                            .set({ status: "error" })
+                            .where(
+                                and(
+                                    eq(tabularCells.reviewId, reviewId),
+                                    eq(tabularCells.documentId, docId),
+                                    eq(tabularCells.columnIndex, col.index),
+                                ),
+                            );
                         write(
                             `data: ${JSON.stringify({ type: "cell_update", document_id: docId, column_index: col.index, content: null, status: "error" })}\n\n`,
                         );
@@ -906,32 +1049,56 @@ tabularRouter.post("/:reviewId/generate", requireAuth, async (req, res) => {
 
 // GET /tabular-review/:reviewId/chats — list chats (metadata only, no messages)
 tabularRouter.get("/:reviewId/chats", requireAuth, async (req, res) => {
-    const userId = res.locals.userId as string;
-    const userEmail = res.locals.userEmail as string | undefined;
-    const { reviewId } = req.params;
-    const db = createServerSupabase();
+    try {
+        const userId = res.locals.userId as string;
+        const userEmail = res.locals.userEmail as string | undefined;
+        const { reviewId } = req.params;
 
-    // Verify access (owner or shared-project member).
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .select("id, user_id, project_id")
-        .eq("id", reviewId)
-        .single();
-    if (error || !review)
-        return void res.status(404).json({ detail: "Review not found" });
-    const access = await ensureReviewAccess(review, userId, userEmail, db);
-    if (!access.ok)
-        return void res.status(404).json({ detail: "Review not found" });
+        // Verify access (owner or shared-project member).
+        const review = (
+            await db
+                .select({
+                    id: tabularReviews.id,
+                    userId: tabularReviews.userId,
+                    projectId: tabularReviews.projectId,
+                    sharedWith: tabularReviews.sharedWith,
+                })
+                .from(tabularReviews)
+                .where(eq(tabularReviews.id, reviewId))
+                .limit(1)
+        )[0];
+        if (!review)
+            return void res.status(404).json({ detail: "Review not found" });
+        const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+        if (!access.ok)
+            return void res.status(404).json({ detail: "Review not found" });
 
-    // Show every member's chats for the review (collaborative), not just
-    // the requester's. Per-chat access is gated above by review access.
-    const { data: chats } = await db
-        .from("tabular_review_chats")
-        .select("id, title, created_at, updated_at, user_id")
-        .eq("review_id", reviewId)
-        .order("updated_at", { ascending: false });
+        // Show every member's chats for the review (collaborative), not just
+        // the requester's. Per-chat access is gated above by review access.
+        const chats = await db
+            .select({
+                id: tabularReviewChats.id,
+                title: tabularReviewChats.title,
+                createdAt: tabularReviewChats.createdAt,
+                updatedAt: tabularReviewChats.updatedAt,
+                userId: tabularReviewChats.userId,
+            })
+            .from(tabularReviewChats)
+            .where(eq(tabularReviewChats.reviewId, reviewId))
+            .orderBy(desc(tabularReviewChats.updatedAt));
 
-    res.json(chats ?? []);
+        res.json(
+            chats.map((c) => ({
+                id: c.id,
+                title: c.title ?? null,
+                created_at: c.createdAt,
+                updated_at: c.updatedAt,
+                user_id: c.userId,
+            })),
+        );
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
 });
 
 // DELETE /tabular-review/:reviewId/chats/:chatId — delete a single chat
@@ -939,18 +1106,23 @@ tabularRouter.delete(
     "/:reviewId/chats/:chatId",
     requireAuth,
     async (req, res) => {
-        const userId = res.locals.userId as string;
-        const { chatId } = req.params;
-        const db = createServerSupabase();
-        // Owner-only delete — sibling collaborators shouldn't be able to wipe
-        // each other's threads.
-        const { error } = await db
-            .from("tabular_review_chats")
-            .delete()
-            .eq("id", chatId)
-            .eq("user_id", userId);
-        if (error) return void res.status(500).json({ detail: error.message });
-        res.status(204).send();
+        try {
+            const userId = res.locals.userId as string;
+            const { chatId } = req.params;
+            // Owner-only delete — sibling collaborators shouldn't be able to wipe
+            // each other's threads.
+            await db
+                .delete(tabularReviewChats)
+                .where(
+                    and(
+                        eq(tabularReviewChats.id, chatId),
+                        eq(tabularReviewChats.userId, userId),
+                    ),
+                );
+            res.status(204).send();
+        } catch (err) {
+            res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+        }
     },
 );
 
@@ -959,37 +1131,63 @@ tabularRouter.get(
     "/:reviewId/chats/:chatId/messages",
     requireAuth,
     async (req, res) => {
-        const userId = res.locals.userId as string;
-        const userEmail = res.locals.userEmail as string | undefined;
-        const { reviewId, chatId } = req.params;
-        const db = createServerSupabase();
+        try {
+            const userId = res.locals.userId as string;
+            const userEmail = res.locals.userEmail as string | undefined;
+            const { reviewId, chatId } = req.params;
 
-        const { data: review } = await db
-            .from("tabular_reviews")
-            .select("id, user_id, project_id")
-            .eq("id", reviewId)
-            .single();
-        if (!review)
-            return void res.status(404).json({ detail: "Review not found" });
-        const access = await ensureReviewAccess(review, userId, userEmail, db);
-        if (!access.ok)
-            return void res.status(404).json({ detail: "Review not found" });
+            const review = (
+                await db
+                    .select({
+                        id: tabularReviews.id,
+                        userId: tabularReviews.userId,
+                        projectId: tabularReviews.projectId,
+                        sharedWith: tabularReviews.sharedWith,
+                    })
+                    .from(tabularReviews)
+                    .where(eq(tabularReviews.id, reviewId))
+                    .limit(1)
+            )[0];
+            if (!review)
+                return void res.status(404).json({ detail: "Review not found" });
+            const access = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
+            if (!access.ok)
+                return void res.status(404).json({ detail: "Review not found" });
 
-        const { data: chat, error: chatError } = await db
-            .from("tabular_review_chats")
-            .select("id, review_id")
-            .eq("id", chatId)
-            .single();
-        if (chatError || !chat || chat.review_id !== reviewId)
-            return void res.status(404).json({ detail: "Chat not found" });
+            const chat = (
+                await db
+                    .select({ id: tabularReviewChats.id, reviewId: tabularReviewChats.reviewId })
+                    .from(tabularReviewChats)
+                    .where(eq(tabularReviewChats.id, chatId))
+                    .limit(1)
+            )[0];
+            if (!chat || chat.reviewId !== reviewId)
+                return void res.status(404).json({ detail: "Chat not found" });
 
-        const { data: messages } = await db
-            .from("tabular_review_chat_messages")
-            .select("id, role, content, annotations, created_at")
-            .eq("chat_id", chatId)
-            .order("created_at", { ascending: true });
+            const messages = await db
+                .select({
+                    id: tabularReviewChatMessages.id,
+                    role: tabularReviewChatMessages.role,
+                    content: tabularReviewChatMessages.content,
+                    annotations: tabularReviewChatMessages.annotations,
+                    createdAt: tabularReviewChatMessages.createdAt,
+                })
+                .from(tabularReviewChatMessages)
+                .where(eq(tabularReviewChatMessages.chatId, chatId))
+                .orderBy(asc(tabularReviewChatMessages.createdAt));
 
-        res.json(messages ?? []);
+            res.json(
+                messages.map((m) => ({
+                    id: m.id,
+                    role: m.role,
+                    content: m.content ?? null,
+                    annotations: m.annotations ?? null,
+                    created_at: m.createdAt,
+                })),
+            );
+        } catch (err) {
+            res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+        }
     },
 );
 
@@ -1118,52 +1316,45 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
             .json({ detail: "messages must include a user message" });
     }
 
-    const db = createServerSupabase();
-    const { data: review, error } = await db
-        .from("tabular_reviews")
-        .select("*")
-        .eq("id", reviewId)
-        .single();
-    if (error || !review)
+    const review = (
+        await db
+            .select()
+            .from(tabularReviews)
+            .where(eq(tabularReviews.id, reviewId))
+            .limit(1)
+    )[0];
+    if (!review)
         return void res.status(404).json({ detail: "Review not found" });
-    const reviewAccess = await ensureReviewAccess(
-        review,
-        userId,
-        userEmail,
-        db,
-    );
+    const reviewAccess = await ensureReviewAccess(reviewForAccess(review), userId, userEmail);
     if (!reviewAccess.ok)
         return void res.status(404).json({ detail: "Review not found" });
 
     // Fetch all cells and documents for this review
-    const { data: cells } = await db
-        .from("tabular_cells")
-        .select("*")
-        .eq("review_id", reviewId);
+    const cells = await db
+        .select()
+        .from(tabularCells)
+        .where(eq(tabularCells.reviewId, reviewId));
 
-    const docIds = [
-        ...new Set((cells ?? []).map((c: any) => c.document_id as string)),
-    ];
+    const docIds = [...new Set(cells.map((c) => c.documentId))];
     let docs: { id: string; filename: string }[] = [];
     if (docIds.length > 0) {
-        const { data } = await db
-            .from("documents")
-            .select("id, filename")
-            .in("id", docIds)
-            .order("created_at", { ascending: true });
-        docs = (data ?? []) as { id: string; filename: string }[];
+        docs = await db
+            .select({ id: documents.id, filename: documents.filename })
+            .from(documents)
+            .where(inArray(documents.id, docIds))
+            .orderBy(asc(documents.createdAt));
     }
 
     const sortedColumns = (
-        (review.columns_config ?? []) as { index: number; name: string }[]
+        (review.columnsConfig ?? []) as { index: number; name: string }[]
     ).sort((a, b) => a.index - b.index);
 
     const tabularStore: TabularCellStore = {
         columns: sortedColumns,
         documents: docs,
         cells: new Map(
-            (cells ?? []).map((c: any) => [
-                `${c.column_index}:${c.document_id}`,
+            cells.map((c) => [
+                `${c.columnIndex}:${c.documentId}`,
                 parseCellContent(c.content),
             ]),
         ),
@@ -1178,32 +1369,40 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
     if (chatId) {
         // Either chat owner OR any project member of the parent review can
         // continue the chat. We've already verified review access above.
-        const { data: existing } = await db
-            .from("tabular_review_chats")
-            .select("id, title, review_id, user_id")
-            .eq("id", chatId)
-            .single();
+        const existing = (
+            await db
+                .select({
+                    id: tabularReviewChats.id,
+                    title: tabularReviewChats.title,
+                    reviewId: tabularReviewChats.reviewId,
+                    userId: tabularReviewChats.userId,
+                })
+                .from(tabularReviewChats)
+                .where(eq(tabularReviewChats.id, chatId))
+                .limit(1)
+        )[0];
         const canUse =
             !!existing &&
-            (existing.review_id === reviewId || existing.user_id === userId);
+            (existing.reviewId === reviewId || existing.userId === userId);
         if (!canUse || !existing) chatId = null;
-        else chatTitle = existing.title;
+        else chatTitle = existing.title ?? null;
     }
 
     if (!chatId) {
-        const { data: newChat } = await db
-            .from("tabular_review_chats")
-            .insert({ review_id: reviewId, user_id: userId })
-            .select("id, title")
-            .single();
+        const newChat = (
+            await db
+                .insert(tabularReviewChats)
+                .values({ reviewId, userId })
+                .returning({ id: tabularReviewChats.id, title: tabularReviewChats.title })
+        )[0];
         chatId = newChat?.id ?? null;
         chatTitle = newChat?.title ?? null;
     }
 
     // Persist user message
     if (chatId) {
-        await db.from("tabular_review_chat_messages").insert({
-            chat_id: chatId,
+        await db.insert(tabularReviewChatMessages).values({
+            chatId,
             role: "user",
             content: lastUser.content,
         });
@@ -1212,7 +1411,7 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
     const apiMessages = buildTabularMessages(
         messages,
         tabularStore,
-        review.title || "Untitled Review",
+        review.title ?? "Untitled Review",
     );
 
     res.setHeader("Content-Type", "text/event-stream");
@@ -1226,7 +1425,7 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
         write(`data: ${JSON.stringify({ type: "chat_id", chatId })}\n\n`);
     }
 
-    const apiKeys = await getUserApiKeys(userId, db);
+    const apiKeys = await getUserApiKeys(userId);
 
     try {
         const { fullText, events } = await runLLMStream({
@@ -1234,7 +1433,6 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
             docStore: new Map(),
             docIndex: {},
             userId,
-            db,
             write,
             extraTools: TABULAR_TOOLS,
             tabularStore,
@@ -1246,21 +1444,21 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
         const annotations = extractTabularAnnotations(fullText, tabularStore);
 
         if (chatId) {
-            await db.from("tabular_review_chat_messages").insert({
-                chat_id: chatId,
+            await db.insert(tabularReviewChatMessages).values({
+                chatId,
                 role: "assistant",
                 content: events.length ? events : null,
                 annotations: annotations.length ? annotations : null,
             });
             await db
-                .from("tabular_review_chats")
-                .update({ updated_at: new Date().toISOString() })
-                .eq("id", chatId);
+                .update(tabularReviewChats)
+                .set({ updatedAt: new Date().toISOString() })
+                .where(eq(tabularReviewChats.id, chatId));
         }
 
         // Generate title on first exchange
         if (chatId && isFirstExchange && !chatTitle && lastUser.content) {
-            const { title_model } = await getUserModelSettings(userId, db);
+            const { title_model } = await getUserModelSettings(userId);
             const title = await generateChatTitle(
                 title_model,
                 lastUser.content,
@@ -1272,9 +1470,9 @@ tabularRouter.post("/:reviewId/chat", requireAuth, async (req, res) => {
             );
             if (title) {
                 await db
-                    .from("tabular_review_chats")
-                    .update({ title })
-                    .eq("id", chatId);
+                    .update(tabularReviewChats)
+                    .set({ title })
+                    .where(eq(tabularReviewChats.id, chatId));
                 write(
                     `data: ${JSON.stringify({ type: "chat_title", chatId, title })}\n\n`,
                 );
