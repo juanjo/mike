@@ -2,6 +2,7 @@ import { Router } from "express";
 import { createClient } from "@supabase/supabase-js";
 import { requireAuth } from "../middleware/auth";
 import { createServerSupabase } from "../lib/supabase";
+import { listAllUsers } from "../lib/users";
 
 function getAdminClient() {
   return createClient(
@@ -112,17 +113,18 @@ workflowsRouter.get("/", requireAuth, async (req, res) => {
         ? await db.from("user_profiles").select("user_id, display_name").in("user_id", sharerIds)
         : { data: [] };
 
-      // Fetch sharer emails via admin client
-      const admin = getAdminClient();
-      const { data: authData } = await admin.auth.admin.listUsers({ perPage: 1000 });
-      const authUsers = authData?.users ?? [];
+      // Fetch sharer emails via Drizzle
+      const allUsers = await listAllUsers();
+      const userEmailById = new Map<string, string>();
+      for (const u of allUsers) {
+        if (u.email) userEmailById.set(u.id, u.email);
+      }
 
       sharedWorkflows = wfs.map((wf) => {
         const share = shares.find((s) => s.workflow_id === wf.id);
         const sharerId = share?.shared_by_user_id;
         const profile = profiles?.find((p) => p.user_id === sharerId);
-        const authUser = authUsers.find((u) => u.id === sharerId);
-        const shared_by_name = profile?.display_name || authUser?.email || null;
+        const shared_by_name = profile?.display_name || (sharerId ? (userEmailById.get(sharerId) ?? null) : null);
         return withWorkflowAccess(wf, {
           allowEdit: !!share?.allow_edit,
           isOwner: false,
