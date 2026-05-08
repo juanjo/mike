@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
+import { db } from "../db/client";
+import { documents, documentVersions, documentEdits } from "../db/schema";
+import { eq, and, inArray, isNull, desc, asc, sql } from "drizzle-orm";
 import {
   buildContentDisposition,
   downloadFile,
@@ -30,21 +32,37 @@ const ALLOWED_TYPES = new Set(["pdf", "docx", "doc"]);
 // GET /single-documents
 documentsRouter.get("/", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
-  const db = createServerSupabase();
-  const { data, error } = await db
-    .from("documents")
-    .select("*")
-    .eq("user_id", userId)
-    .is("project_id", null)
-    .order("created_at", { ascending: false });
-  if (error) return void res.status(500).json({ detail: error.message });
-  const docs = (data ?? []) as unknown as {
-    id: string;
-    current_version_id?: string | null;
-  }[];
-  await attachLatestVersionNumbers(db, docs);
-  await attachActiveVersionPaths(db, docs);
-  res.json(docs);
+  try {
+    const data = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.userId, userId), isNull(documents.projectId)))
+      .orderBy(desc(documents.createdAt));
+    const docs = data.map((d) => ({
+      id: d.id,
+      project_id: d.projectId,
+      user_id: d.userId,
+      filename: d.filename,
+      file_type: d.fileType,
+      size_bytes: d.sizeBytes,
+      page_count: d.pageCount,
+      structure_tree: d.structureTree,
+      status: d.status,
+      folder_id: d.folderId,
+      created_at: d.createdAt,
+      updated_at: d.updatedAt,
+      current_version_id: d.currentVersionId,
+    })) as unknown as {
+      id: string;
+      current_version_id?: string | null;
+      [k: string]: unknown;
+    }[];
+    await attachLatestVersionNumbers(undefined, docs);
+    await attachActiveVersionPaths(undefined, docs);
+    res.json(docs);
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /single-documents
@@ -54,8 +72,7 @@ documentsRouter.post(
   singleFileUpload("file"),
   async (req, res) => {
     const userId = res.locals.userId as string;
-    const db = createServerSupabase();
-    await handleDocumentUpload(req, res, userId, null, db);
+    await handleDocumentUpload(req, res, userId, null);
   },
 );
 
@@ -63,32 +80,38 @@ documentsRouter.post(
 documentsRouter.delete("/:documentId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { documentId } = req.params;
-  const db = createServerSupabase();
+  try {
+    const doc = (
+      await db
+        .select({ id: documents.id })
+        .from(documents)
+        .where(and(eq(documents.id, documentId), eq(documents.userId, userId)))
+        .limit(1)
+    )[0];
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const { data: doc, error } = await db
-    .from("documents")
-    .select("id")
-    .eq("id", documentId)
-    .eq("user_id", userId)
-    .single();
-  if (error || !doc)
-    return void res.status(404).json({ detail: "Document not found" });
-
-  // Storage now lives on document_versions — fan out and delete each
-  // version's bytes (DOCX + PDF rendition) before dropping rows.
-  const { data: versions } = await db
-    .from("document_versions")
-    .select("storage_path, pdf_storage_path")
-    .eq("document_id", documentId);
-  await Promise.all(
-    (versions ?? []).flatMap((v) =>
-      [v.storage_path, v.pdf_storage_path]
-        .filter((p): p is string => typeof p === "string" && p.length > 0)
-        .map((p) => deleteFile(p).catch(() => {})),
-    ),
-  );
-  await db.from("documents").delete().eq("id", documentId);
-  res.status(204).send();
+    // Storage now lives on document_versions — fan out and delete each
+    // version's bytes (DOCX + PDF rendition) before dropping rows.
+    const versions = await db
+      .select({
+        storagePath: documentVersions.storagePath,
+        pdfStoragePath: documentVersions.pdfStoragePath,
+      })
+      .from(documentVersions)
+      .where(eq(documentVersions.documentId, documentId));
+    await Promise.all(
+      versions.flatMap((v) =>
+        [v.storagePath, v.pdfStoragePath]
+          .filter((p): p is string => typeof p === "string" && p.length > 0)
+          .map((p) => deleteFile(p).catch(() => {})),
+      ),
+    );
+    await db.delete(documents).where(eq(documents.id, documentId));
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /single-documents/:documentId/display
@@ -100,55 +123,74 @@ documentsRouter.get("/:documentId/display", requireAuth, async (req, res) => {
   const { documentId } = req.params;
   const versionIdParam =
     typeof req.query.version_id === "string" ? req.query.version_id : null;
-  const db = createServerSupabase();
+  try {
+    const row = (
+      await db
+        .select({
+          id: documents.id,
+          filename: documents.filename,
+          fileType: documents.fileType,
+          userId: documents.userId,
+          projectId: documents.projectId,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
+    const doc = row
+      ? {
+          id: row.id,
+          filename: row.filename,
+          file_type: row.fileType,
+          user_id: row.userId,
+          project_id: row.projectId,
+        }
+      : null;
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
+    const access = await ensureDocAccess(doc, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const { data: doc } = await db
-    .from("documents")
-    .select("id, filename, file_type, user_id, project_id")
-    .eq("id", documentId)
-    .single();
-  if (!doc)
-    return void res.status(404).json({ detail: "Document not found" });
-  const access = await ensureDocAccess(doc, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Document not found" });
+    const active = await loadActiveVersion(documentId, undefined, versionIdParam);
+    if (!active)
+      return void res.status(404).json({ detail: "No file available" });
 
-  const active = await loadActiveVersion(documentId, db, versionIdParam);
-  if (!active)
-    return void res.status(404).json({ detail: "No file available" });
+    const fileType = doc.file_type ?? "";
+    const isDocx = fileType === "docx" || fileType === "doc";
 
-  const fileType = (doc.file_type as string) ?? "";
-  const isDocx = fileType === "docx" || fileType === "doc";
+    // For DOCX, prefer the per-version PDF rendition if one exists.
+    const servePath =
+      isDocx && active.pdf_storage_path
+        ? active.pdf_storage_path
+        : active.storage_path;
+    const raw = await downloadFile(servePath);
+    if (!raw)
+      return void res
+        .status(404)
+        .json({ detail: "Document not found in storage" });
 
-  // For DOCX, prefer the per-version PDF rendition if one exists.
-  const servePath =
-    isDocx && active.pdf_storage_path
-      ? active.pdf_storage_path
-      : active.storage_path;
-  const raw = await downloadFile(servePath);
-  if (!raw)
-    return void res
-      .status(404)
-      .json({ detail: "Document not found in storage" });
-
-  if (fileType === "pdf" || (isDocx && active.pdf_storage_path)) {
-    res.setHeader("Content-Type", "application/pdf");
-    res.setHeader(
-      "Content-Disposition",
-      buildContentDisposition("inline", doc.filename as string),
-    );
-    res.send(Buffer.from(raw));
-  } else {
-    // Fallback: serve raw DOCX (mammoth will handle it client-side)
-    res.setHeader(
-      "Content-Type",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    );
-    res.setHeader(
-      "Content-Disposition",
-      buildContentDisposition("inline", doc.filename as string),
-    );
-    res.send(Buffer.from(raw));
+    if (fileType === "pdf" || (isDocx && active.pdf_storage_path)) {
+      res.setHeader("Content-Type", "application/pdf");
+      res.setHeader(
+        "Content-Disposition",
+        buildContentDisposition("inline", doc.filename),
+      );
+      res.send(Buffer.from(raw));
+    } else {
+      // Fallback: serve raw DOCX (mammoth will handle it client-side)
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      );
+      res.setHeader(
+        "Content-Disposition",
+        buildContentDisposition("inline", doc.filename),
+      );
+      res.send(Buffer.from(raw));
+    }
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
 });
 
@@ -161,48 +203,65 @@ documentsRouter.post("/download-zip", requireAuth, async (req, res) => {
   if (!Array.isArray(document_ids) || document_ids.length === 0)
     return void res.status(400).json({ detail: "document_ids is required" });
 
-  const db = createServerSupabase();
-  const { data: rawDocs, error } = await db
-    .from("documents")
-    .select("id, filename, file_type, current_version_id, user_id, project_id")
-    .in("id", document_ids);
+  try {
+    const rawRows = await db
+      .select({
+        id: documents.id,
+        filename: documents.filename,
+        fileType: documents.fileType,
+        currentVersionId: documents.currentVersionId,
+        userId: documents.userId,
+        projectId: documents.projectId,
+      })
+      .from(documents)
+      .where(inArray(documents.id, document_ids));
 
-  if (error) return void res.status(500).json({ detail: error.message });
-  // Filter to docs the user actually has access to (own + shared-project).
-  const accessChecks = await Promise.all(
-    (rawDocs ?? []).map(async (d) => ({
-      doc: d,
-      access: await ensureDocAccess(
-        d as { user_id: string; project_id: string | null },
-        userId,
-        userEmail,
-        db,
-      ),
-    })),
-  );
-  const docs = accessChecks
-    .filter((x) => x.access.ok)
-    .map((x) => x.doc as { id: string; filename: string });
-  if (!docs || docs.length === 0)
-    return void res.status(404).json({ detail: "No documents found" });
+    const rawDocs = rawRows.map((d) => ({
+      id: d.id,
+      filename: d.filename,
+      file_type: d.fileType,
+      current_version_id: d.currentVersionId,
+      user_id: d.userId,
+      project_id: d.projectId,
+    }));
 
-  const JSZip = (await import("jszip")).default;
-  const zip = new JSZip();
+    // Filter to docs the user actually has access to (own + shared-project).
+    const accessChecks = await Promise.all(
+      rawDocs.map(async (d) => ({
+        doc: d,
+        access: await ensureDocAccess(
+          d as { user_id: string; project_id: string | null },
+          userId,
+          userEmail,
+        ),
+      })),
+    );
+    const docs = accessChecks
+      .filter((x) => x.access.ok)
+      .map((x) => x.doc as { id: string; filename: string });
+    if (!docs || docs.length === 0)
+      return void res.status(404).json({ detail: "No documents found" });
 
-  await Promise.all(
-    docs.map(async (doc) => {
-      const active = await loadActiveVersion(doc.id, db);
-      if (!active) return;
-      const raw = await downloadFile(active.storage_path);
-      if (!raw) return;
-      zip.file(doc.filename, Buffer.from(raw));
-    }),
-  );
+    const JSZip = (await import("jszip")).default;
+    const zip = new JSZip();
 
-  const content = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
-  res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", 'attachment; filename="documents.zip"');
-  res.send(content);
+    await Promise.all(
+      docs.map(async (doc) => {
+        const active = await loadActiveVersion(doc.id);
+        if (!active) return;
+        const raw = await downloadFile(active.storage_path);
+        if (!raw) return;
+        zip.file(doc.filename, Buffer.from(raw));
+      }),
+    );
+
+    const content = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    res.setHeader("Content-Type", "application/zip");
+    res.setHeader("Content-Disposition", 'attachment; filename="documents.zip"');
+    res.send(content);
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /single-documents/:documentId/url
@@ -213,45 +272,62 @@ documentsRouter.get("/:documentId/url", requireAuth, async (req, res) => {
   const userEmail = res.locals.userEmail as string | undefined;
   const { documentId } = req.params;
   const versionIdParam = typeof req.query.version_id === "string" ? req.query.version_id : null;
-  const db = createServerSupabase();
+  try {
+    const row = (
+      await db
+        .select({
+          id: documents.id,
+          filename: documents.filename,
+          userId: documents.userId,
+          projectId: documents.projectId,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
+    const doc = row
+      ? {
+          id: row.id,
+          filename: row.filename,
+          user_id: row.userId,
+          project_id: row.projectId,
+        }
+      : null;
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
+    const access = await ensureDocAccess(doc, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const { data: doc, error } = await db
-    .from("documents")
-    .select("id, filename, user_id, project_id")
-    .eq("id", documentId)
-    .single();
-  if (error || !doc)
-    return void res.status(404).json({ detail: "Document not found" });
-  const access = await ensureDocAccess(doc, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Document not found" });
+    const active = await loadActiveVersion(documentId, undefined, versionIdParam);
+    if (!active)
+      return void res.status(404).json({ detail: "No file available" });
 
-  const active = await loadActiveVersion(documentId, db, versionIdParam);
-  if (!active)
-    return void res.status(404).json({ detail: "No file available" });
+    const downloadFilename = resolveDownloadFilename(
+      doc.filename,
+      active.display_name,
+      active.version_number,
+    );
+    const url = await getSignedUrl(
+      active.storage_path,
+      3600,
+      downloadFilename,
+    );
+    if (!url)
+      return void res.status(503).json({ detail: "Storage not configured" });
 
-  const downloadFilename = resolveDownloadFilename(
-    doc.filename as string,
-    active.display_name,
-    active.version_number,
-  );
-  const url = await getSignedUrl(
-    active.storage_path,
-    3600,
-    downloadFilename,
-  );
-  if (!url)
-    return void res.status(503).json({ detail: "Storage not configured" });
-
-  res.json({
-    url,
-    document_id: documentId,
-    filename: downloadFilename,
-    version_id: active.id,
-    // Lets the frontend decide between DocView (PDF.js) and DocxView
-    // (docx-preview) without a follow-up round-trip.
-    has_pdf_rendition: !!active.pdf_storage_path,
-  });
+    res.json({
+      url,
+      document_id: documentId,
+      filename: downloadFilename,
+      version_id: active.id,
+      // Lets the frontend decide between DocView (PDF.js) and DocxView
+      // (docx-preview) without a follow-up round-trip.
+      has_pdf_rendition: !!active.pdf_storage_path,
+    });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /single-documents/:documentId/docx
@@ -264,43 +340,60 @@ documentsRouter.get("/:documentId/docx", requireAuth, async (req, res) => {
   const userEmail = res.locals.userEmail as string | undefined;
   const { documentId } = req.params;
   const versionIdParam = typeof req.query.version_id === "string" ? req.query.version_id : null;
-  const db = createServerSupabase();
+  try {
+    const row = (
+      await db
+        .select({
+          id: documents.id,
+          filename: documents.filename,
+          userId: documents.userId,
+          projectId: documents.projectId,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
+    const doc = row
+      ? {
+          id: row.id,
+          filename: row.filename,
+          user_id: row.userId,
+          project_id: row.projectId,
+        }
+      : null;
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
+    const access = await ensureDocAccess(doc, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const { data: doc, error } = await db
-    .from("documents")
-    .select("id, filename, user_id, project_id")
-    .eq("id", documentId)
-    .single();
-  if (error || !doc)
-    return void res.status(404).json({ detail: "Document not found" });
-  const access = await ensureDocAccess(doc, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Document not found" });
+    const active = await loadActiveVersion(documentId, undefined, versionIdParam);
+    if (!active)
+      return void res.status(404).json({ detail: "No file available" });
 
-  const active = await loadActiveVersion(documentId, db, versionIdParam);
-  if (!active)
-    return void res.status(404).json({ detail: "No file available" });
+    const raw = await downloadFile(active.storage_path);
+    if (!raw)
+      return void res.status(404).json({ detail: "Document bytes not available" });
 
-  const raw = await downloadFile(active.storage_path);
-  if (!raw)
-    return void res.status(404).json({ detail: "Document bytes not available" });
-
-  res.setHeader(
-    "Content-Type",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  );
-  res.setHeader(
-    "Content-Disposition",
-    buildContentDisposition(
-      "inline",
-      resolveDownloadFilename(
-        doc.filename as string,
-        active.display_name,
-        active.version_number,
+    res.setHeader(
+      "Content-Type",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+    res.setHeader(
+      "Content-Disposition",
+      buildContentDisposition(
+        "inline",
+        resolveDownloadFilename(
+          doc.filename,
+          active.display_name,
+          active.version_number,
+        ),
       ),
-    ),
-  );
-  res.send(Buffer.from(raw));
+    );
+    res.send(Buffer.from(raw));
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // Compose a download-friendly filename that carries the edit version
@@ -347,29 +440,60 @@ documentsRouter.get("/:documentId/versions", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { documentId } = req.params;
-  const db = createServerSupabase();
+  try {
+    const row = (
+      await db
+        .select({
+          id: documents.id,
+          currentVersionId: documents.currentVersionId,
+          userId: documents.userId,
+          projectId: documents.projectId,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
+    const doc = row
+      ? {
+          id: row.id,
+          current_version_id: row.currentVersionId,
+          user_id: row.userId,
+          project_id: row.projectId,
+        }
+      : null;
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
+    const access = await ensureDocAccess(doc, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const { data: doc } = await db
-    .from("documents")
-    .select("id, current_version_id, user_id, project_id")
-    .eq("id", documentId)
-    .single();
-  if (!doc)
-    return void res.status(404).json({ detail: "Document not found" });
-  const access = await ensureDocAccess(doc, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Document not found" });
+    const rows = await db
+      .select({
+        id: documentVersions.id,
+        versionNumber: documentVersions.versionNumber,
+        source: documentVersions.source,
+        createdAt: documentVersions.createdAt,
+        displayName: documentVersions.displayName,
+      })
+      .from(documentVersions)
+      .where(eq(documentVersions.documentId, documentId))
+      .orderBy(asc(documentVersions.createdAt));
 
-  const { data: rows } = await db
-    .from("document_versions")
-    .select("id, version_number, source, created_at, display_name")
-    .eq("document_id", documentId)
-    .order("created_at", { ascending: true });
+    const versions = rows.map((r) => ({
+      id: r.id,
+      version_number: r.versionNumber,
+      source: r.source,
+      created_at: r.createdAt,
+      display_name: r.displayName,
+    }));
 
-  res.json({
-    current_version_id: doc.current_version_id,
-    versions: rows ?? [],
-  });
+    res.json({
+      current_version_id: doc.current_version_id,
+      versions,
+    });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /single-documents/:documentId/versions
@@ -384,156 +508,192 @@ documentsRouter.post(
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId } = req.params;
-    const db = createServerSupabase();
 
     const file = req.file;
     if (!file)
       return void res.status(400).json({ detail: "file is required" });
 
-    const { data: doc } = await db
-      .from("documents")
-      .select("id, filename, file_type, user_id, project_id")
-      .eq("id", documentId)
-      .single();
-    if (!doc)
-      return void res.status(404).json({ detail: "Document not found" });
-    const access = await ensureDocAccess(doc, userId, userEmail, db);
-    if (!access.ok)
-      return void res.status(404).json({ detail: "Document not found" });
-
-    // Reject if the uploaded file's extension doesn't match the document's
-    // declared type — otherwise every downstream viewer/extractor breaks.
-    const suffix = file.originalname.includes(".")
-      ? file.originalname.split(".").pop()!.toLowerCase()
-      : "";
-    if (doc.file_type && suffix && doc.file_type !== suffix) {
-      return void res.status(400).json({
-        detail: `Uploaded file type (${suffix}) does not match document type (${doc.file_type}).`,
-      });
-    }
-
-    // Peg the new version into a predictable /versions/:id path under the
-    // existing document folder so ops can spot the history in storage.
-    const versionSlug = crypto.randomUUID().replace(/-/g, "");
-    const key = versionStorageKey(
-      userId,
-      documentId,
-      versionSlug,
-      file.originalname,
-    );
-    const contentType =
-      suffix === "pdf"
-        ? "application/pdf"
-        : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
     try {
-      await uploadFile(
-        key,
-        file.buffer.buffer.slice(
-          file.buffer.byteOffset,
-          file.buffer.byteOffset + file.buffer.byteLength,
-        ) as ArrayBuffer,
-        contentType,
-      );
-    } catch (e) {
-      console.error("[versions/upload] storage write failed", e);
-      return void res
-        .status(500)
-        .json({ detail: "Failed to upload new version." });
-    }
-
-    // Render this version's bytes to PDF up front so /display can show
-    // historical versions without on-demand conversion. Same logic as the
-    // initial-upload pipeline; failures don't block the version row.
-    let pdfStoragePath: string | null = null;
-    if (suffix === "docx" || suffix === "doc") {
-      try {
-        const pdfBuf = await docxToPdf(file.buffer);
-        const pdfKey = `converted-pdfs/${userId}/${documentId}/${versionSlug}.pdf`;
-        await uploadFile(
-          pdfKey,
-          pdfBuf.buffer.slice(
-            pdfBuf.byteOffset,
-            pdfBuf.byteOffset + pdfBuf.byteLength,
-          ) as ArrayBuffer,
-          "application/pdf",
-        );
-        pdfStoragePath = pdfKey;
-      } catch (err) {
-        console.error(
-          `[versions/upload] DOCX→PDF conversion failed for ${file.originalname}:`,
-          err,
-        );
-      }
-    } else if (suffix === "pdf") {
-      // For PDF uploads, the uploaded bytes are themselves the PDF rendition.
-      pdfStoragePath = key;
-    }
-
-    // Per-document sequential version_number — the upload is V1 and
-    // user_upload + assistant_edit count forward from there.
-    const { data: maxRow } = await db
-      .from("document_versions")
-      .select("version_number")
-      .eq("document_id", documentId)
-      .in("source", ["upload", "user_upload", "assistant_edit"])
-      .order("version_number", { ascending: false, nullsFirst: false })
-      .limit(1)
-      .maybeSingle();
-    const nextVersionNumber =
-      ((maxRow?.version_number as number | null) ?? 1) + 1;
-
-    const defaultDisplayName =
-      typeof req.body?.display_name === "string" &&
-      req.body.display_name.trim()
-        ? req.body.display_name.trim().slice(0, 200)
-        : file.originalname;
-
-    const { data: versionRow, error: verErr } = await db
-      .from("document_versions")
-      .insert({
-        document_id: documentId,
-        storage_path: key,
-        pdf_storage_path: pdfStoragePath,
-        source: "user_upload",
-        version_number: nextVersionNumber,
-        display_name: defaultDisplayName,
-      })
-      .select("id, version_number, source, created_at, display_name")
-      .single();
-    if (verErr || !versionRow) {
-      console.error("[versions/upload] insert failed", verErr);
-      return void res
-        .status(500)
-        .json({ detail: "Failed to record new version." });
-    }
-
-    // Also propagate the user-provided display_name to the parent document's
-    // filename so the document's display name stays in sync across the UI.
-    // Preserve a sensible extension: if the display_name has none, append
-    // the uploaded file's extension (fallback: the existing doc's extension).
-    const documentsUpdate: Record<string, unknown> = {
-      current_version_id: versionRow.id,
-    };
-    const providedDisplayName =
-      typeof req.body?.display_name === "string" &&
-      req.body.display_name.trim()
-        ? req.body.display_name.trim().slice(0, 200)
+      const row = (
+        await db
+          .select({
+            id: documents.id,
+            filename: documents.filename,
+            fileType: documents.fileType,
+            userId: documents.userId,
+            projectId: documents.projectId,
+          })
+          .from(documents)
+          .where(eq(documents.id, documentId))
+          .limit(1)
+      )[0];
+      const doc = row
+        ? {
+            id: row.id,
+            filename: row.filename,
+            file_type: row.fileType,
+            user_id: row.userId,
+            project_id: row.projectId,
+          }
         : null;
-    if (providedDisplayName) {
-      const hasExt = /\.[a-z0-9]{1,6}$/i.test(providedDisplayName);
-      const existingExt = (doc.filename as string | null)?.match(
-        /\.[a-z0-9]{1,6}$/i,
-      )?.[0];
-      const uploadedExt = suffix ? `.${suffix}` : "";
-      const ext = hasExt ? "" : uploadedExt || existingExt || "";
-      documentsUpdate.filename = `${providedDisplayName}${ext}`;
-    }
-    await db
-      .from("documents")
-      .update(documentsUpdate)
-      .eq("id", documentId);
+      if (!doc)
+        return void res.status(404).json({ detail: "Document not found" });
+      const access = await ensureDocAccess(doc, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Document not found" });
 
-    res.status(201).json(versionRow);
+      // Reject if the uploaded file's extension doesn't match the document's
+      // declared type — otherwise every downstream viewer/extractor breaks.
+      const suffix = file.originalname.includes(".")
+        ? file.originalname.split(".").pop()!.toLowerCase()
+        : "";
+      if (doc.file_type && suffix && doc.file_type !== suffix) {
+        return void res.status(400).json({
+          detail: `Uploaded file type (${suffix}) does not match document type (${doc.file_type}).`,
+        });
+      }
+
+      // Peg the new version into a predictable /versions/:id path under the
+      // existing document folder so ops can spot the history in storage.
+      const versionSlug = crypto.randomUUID().replace(/-/g, "");
+      const key = versionStorageKey(
+        userId,
+        documentId,
+        versionSlug,
+        file.originalname,
+      );
+      const contentType =
+        suffix === "pdf"
+          ? "application/pdf"
+          : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+      try {
+        await uploadFile(
+          key,
+          file.buffer.buffer.slice(
+            file.buffer.byteOffset,
+            file.buffer.byteOffset + file.buffer.byteLength,
+          ) as ArrayBuffer,
+          contentType,
+        );
+      } catch (e) {
+        console.error("[versions/upload] storage write failed", e);
+        return void res
+          .status(500)
+          .json({ detail: "Failed to upload new version." });
+      }
+
+      // Render this version's bytes to PDF up front so /display can show
+      // historical versions without on-demand conversion. Same logic as the
+      // initial-upload pipeline; failures don't block the version row.
+      let pdfStoragePath: string | null = null;
+      if (suffix === "docx" || suffix === "doc") {
+        try {
+          const pdfBuf = await docxToPdf(file.buffer);
+          const pdfKey = `converted-pdfs/${userId}/${documentId}/${versionSlug}.pdf`;
+          await uploadFile(
+            pdfKey,
+            pdfBuf.buffer.slice(
+              pdfBuf.byteOffset,
+              pdfBuf.byteOffset + pdfBuf.byteLength,
+            ) as ArrayBuffer,
+            "application/pdf",
+          );
+          pdfStoragePath = pdfKey;
+        } catch (err) {
+          console.error(
+            `[versions/upload] DOCX→PDF conversion failed for ${file.originalname}:`,
+            err,
+          );
+        }
+      } else if (suffix === "pdf") {
+        // For PDF uploads, the uploaded bytes are themselves the PDF rendition.
+        pdfStoragePath = key;
+      }
+
+      // Per-document sequential version_number — the upload is V1 and
+      // user_upload + assistant_edit count forward from there.
+      const maxRow = (
+        await db
+          .select({ versionNumber: documentVersions.versionNumber })
+          .from(documentVersions)
+          .where(
+            and(
+              eq(documentVersions.documentId, documentId),
+              inArray(documentVersions.source, ["upload", "user_upload", "assistant_edit"]),
+            ),
+          )
+          .orderBy(desc(documentVersions.versionNumber))
+          .limit(1)
+      )[0];
+      const nextVersionNumber = ((maxRow?.versionNumber ?? 1)) + 1;
+
+      const defaultDisplayName =
+        typeof req.body?.display_name === "string" &&
+        req.body.display_name.trim()
+          ? req.body.display_name.trim().slice(0, 200)
+          : file.originalname;
+
+      const versionRow = (
+        await db
+          .insert(documentVersions)
+          .values({
+            documentId,
+            storagePath: key,
+            pdfStoragePath,
+            source: "user_upload",
+            versionNumber: nextVersionNumber,
+            displayName: defaultDisplayName,
+          })
+          .returning({
+            id: documentVersions.id,
+            versionNumber: documentVersions.versionNumber,
+            source: documentVersions.source,
+            createdAt: documentVersions.createdAt,
+            displayName: documentVersions.displayName,
+          })
+      )[0];
+      if (!versionRow) {
+        console.error("[versions/upload] insert failed");
+        return void res
+          .status(500)
+          .json({ detail: "Failed to record new version." });
+      }
+
+      // Also propagate the user-provided display_name to the parent document's
+      // filename so the document's display name stays in sync across the UI.
+      const documentsUpdate: Record<string, unknown> = {
+        currentVersionId: versionRow.id,
+      };
+      const providedDisplayName =
+        typeof req.body?.display_name === "string" &&
+        req.body.display_name.trim()
+          ? req.body.display_name.trim().slice(0, 200)
+          : null;
+      if (providedDisplayName) {
+        const hasExt = /\.[a-z0-9]{1,6}$/i.test(providedDisplayName);
+        const existingExt = (doc.filename ?? "").match(
+          /\.[a-z0-9]{1,6}$/i,
+        )?.[0];
+        const uploadedExt = suffix ? `.${suffix}` : "";
+        const ext = hasExt ? "" : uploadedExt || existingExt || "";
+        documentsUpdate.filename = `${providedDisplayName}${ext}`;
+      }
+      await db
+        .update(documents)
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        .set(documentsUpdate as any)
+        .where(eq(documents.id, documentId));
+
+      res.status(201).json({
+        id: versionRow.id,
+        version_number: versionRow.versionNumber,
+        source: versionRow.source,
+        created_at: versionRow.createdAt,
+        display_name: versionRow.displayName,
+      });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
   },
 );
 
@@ -547,34 +707,62 @@ documentsRouter.patch(
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { documentId, versionId } = req.params;
-    const db = createServerSupabase();
+    try {
+      const row = (
+        await db
+          .select({
+            id: documents.id,
+            userId: documents.userId,
+            projectId: documents.projectId,
+          })
+          .from(documents)
+          .where(eq(documents.id, documentId))
+          .limit(1)
+      )[0];
+      const doc = row
+        ? { id: row.id, user_id: row.userId, project_id: row.projectId }
+        : null;
+      if (!doc)
+        return void res.status(404).json({ detail: "Document not found" });
+      const access = await ensureDocAccess(doc, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Document not found" });
 
-    const { data: doc } = await db
-      .from("documents")
-      .select("id, user_id, project_id")
-      .eq("id", documentId)
-      .single();
-    if (!doc)
-      return void res.status(404).json({ detail: "Document not found" });
-    const access = await ensureDocAccess(doc, userId, userEmail, db);
-    if (!access.ok)
-      return void res.status(404).json({ detail: "Document not found" });
+      const raw = req.body?.display_name;
+      const displayName =
+        typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 200) : null;
 
-    const raw = req.body?.display_name;
-    const displayName =
-      typeof raw === "string" && raw.trim() ? raw.trim().slice(0, 200) : null;
-
-    const { data: updated, error } = await db
-      .from("document_versions")
-      .update({ display_name: displayName })
-      .eq("id", versionId)
-      .eq("document_id", documentId)
-      .select("id, version_number, source, created_at, display_name")
-      .single();
-    if (error || !updated) {
-      return void res.status(404).json({ detail: "Version not found" });
+      const updated = (
+        await db
+          .update(documentVersions)
+          .set({ displayName })
+          .where(
+            and(
+              eq(documentVersions.id, versionId),
+              eq(documentVersions.documentId, documentId),
+            ),
+          )
+          .returning({
+            id: documentVersions.id,
+            versionNumber: documentVersions.versionNumber,
+            source: documentVersions.source,
+            createdAt: documentVersions.createdAt,
+            displayName: documentVersions.displayName,
+          })
+      )[0];
+      if (!updated) {
+        return void res.status(404).json({ detail: "Version not found" });
+      }
+      res.json({
+        id: updated.id,
+        version_number: updated.versionNumber,
+        source: updated.source,
+        created_at: updated.createdAt,
+        display_name: updated.displayName,
+      });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
     }
-    res.json(updated);
   },
 );
 
@@ -592,31 +780,42 @@ documentsRouter.get(
     const { documentId } = req.params;
     const versionIdParam =
       typeof req.query.version_id === "string" ? req.query.version_id : null;
-    const db = createServerSupabase();
+    try {
+      const row = (
+        await db
+          .select({
+            id: documents.id,
+            userId: documents.userId,
+            projectId: documents.projectId,
+          })
+          .from(documents)
+          .where(eq(documents.id, documentId))
+          .limit(1)
+      )[0];
+      const doc = row
+        ? { id: row.id, user_id: row.userId, project_id: row.projectId }
+        : null;
+      if (!doc)
+        return void res.status(404).json({ detail: "Document not found" });
+      const access = await ensureDocAccess(doc, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Document not found" });
 
-    const { data: doc } = await db
-      .from("documents")
-      .select("id, user_id, project_id")
-      .eq("id", documentId)
-      .single();
-    if (!doc)
-      return void res.status(404).json({ detail: "Document not found" });
-    const access = await ensureDocAccess(doc, userId, userEmail, db);
-    if (!access.ok)
-      return void res.status(404).json({ detail: "Document not found" });
+      const active = await loadActiveVersion(documentId, undefined, versionIdParam);
+      if (!active)
+        return void res.status(404).json({ detail: "No file available" });
 
-    const active = await loadActiveVersion(documentId, db, versionIdParam);
-    if (!active)
-      return void res.status(404).json({ detail: "No file available" });
+      const raw = await downloadFile(active.storage_path);
+      if (!raw)
+        return void res
+          .status(404)
+          .json({ detail: "Document bytes not available" });
 
-    const raw = await downloadFile(active.storage_path);
-    if (!raw)
-      return void res
-        .status(404)
-        .json({ detail: "Document bytes not available" });
-
-    const ids = await extractTrackedChangeIds(Buffer.from(raw));
-    res.json({ ids });
+      const ids = await extractTrackedChangeIds(Buffer.from(raw));
+      res.json({ ids });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
   },
 );
 
@@ -630,192 +829,259 @@ async function handleEditResolution(
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { documentId, editId } = req.params;
-  const db = createServerSupabase();
 
-  console.log(`[edit-resolution] incoming ${mode}`, {
-    userId,
-    documentId,
-    editId,
-  });
-
-  const { data: edit, error: editErr } = await db
-    .from("document_edits")
-    .select("id, document_id, change_id, del_w_id, ins_w_id, status")
-    .eq("id", editId)
-    .eq("document_id", documentId)
-    .single();
-  console.log(`[edit-resolution] fetched edit row`, { edit, editErr });
-  if (!edit) {
-    console.log(`[edit-resolution] edit not found, returning 404`);
-    return void res.status(404).json({ detail: "Edit not found" });
-  }
-  // Idempotent: if the edit is already resolved, return the current doc
-  // state so stale UI (e.g. an old chat reloaded in a new session) can
-  // reconcile without throwing.
-  if (edit.status !== "pending") {
-    console.log(`[edit-resolution] edit already resolved`, {
+  try {
+    console.log(`[edit-resolution] incoming ${mode}`, {
+      userId,
+      documentId,
       editId,
-      status: edit.status,
     });
-    const { data: doc } = await db
-      .from("documents")
-      .select("current_version_id, filename, user_id, project_id")
-      .eq("id", documentId)
-      .single();
-    if (!doc) {
-      console.log(`[edit-resolution] doc not found for resolved edit`);
-      return void res.status(404).json({ detail: "Document not found" });
+
+    const editRow = (
+      await db
+        .select({
+          id: documentEdits.id,
+          documentId: documentEdits.documentId,
+          changeId: documentEdits.changeId,
+          delWId: documentEdits.delWId,
+          insWId: documentEdits.insWId,
+          status: documentEdits.status,
+        })
+        .from(documentEdits)
+        .where(
+          and(
+            eq(documentEdits.id, editId),
+            eq(documentEdits.documentId, documentId),
+          ),
+        )
+        .limit(1)
+    )[0];
+    const edit = editRow
+      ? {
+          id: editRow.id,
+          document_id: editRow.documentId,
+          change_id: editRow.changeId,
+          del_w_id: editRow.delWId,
+          ins_w_id: editRow.insWId,
+          status: editRow.status,
+        }
+      : null;
+    console.log(`[edit-resolution] fetched edit row`, { edit });
+    if (!edit) {
+      console.log(`[edit-resolution] edit not found, returning 404`);
+      return void res.status(404).json({ detail: "Edit not found" });
     }
-    const accessResolved = await ensureDocAccess(doc, userId, userEmail, db);
-    if (!accessResolved.ok) {
-      console.log(`[edit-resolution] doc access denied for resolved edit`);
-      return void res.status(404).json({ detail: "Document not found" });
+    // Idempotent: if the edit is already resolved, return the current doc
+    // state so stale UI (e.g. an old chat reloaded in a new session) can
+    // reconcile without throwing.
+    if (edit.status !== "pending") {
+      console.log(`[edit-resolution] edit already resolved`, {
+        editId,
+        status: edit.status,
+      });
+      const docRow = (
+        await db
+          .select({
+            currentVersionId: documents.currentVersionId,
+            filename: documents.filename,
+            userId: documents.userId,
+            projectId: documents.projectId,
+          })
+          .from(documents)
+          .where(eq(documents.id, documentId))
+          .limit(1)
+      )[0];
+      const doc = docRow
+        ? {
+            current_version_id: docRow.currentVersionId,
+            filename: docRow.filename,
+            user_id: docRow.userId,
+            project_id: docRow.projectId,
+          }
+        : null;
+      if (!doc) {
+        console.log(`[edit-resolution] doc not found for resolved edit`);
+        return void res.status(404).json({ detail: "Document not found" });
+      }
+      const accessResolved = await ensureDocAccess(doc, userId, userEmail);
+      if (!accessResolved.ok) {
+        console.log(`[edit-resolution] doc access denied for resolved edit`);
+        return void res.status(404).json({ detail: "Document not found" });
+      }
+      const activeForResolved = await loadActiveVersion(documentId);
+      const payload = {
+        ok: true,
+        already_resolved: true,
+        status: edit.status,
+        version_id: doc.current_version_id ?? null,
+        download_url: activeForResolved
+          ? buildDownloadUrl(
+              activeForResolved.storage_path,
+              doc.filename ?? "document.docx",
+            )
+          : null,
+        remaining_pending: 0,
+      };
+      console.log(`[edit-resolution] returning already-resolved payload`, payload);
+      return void res.status(200).json(payload);
     }
-    const activeForResolved = await loadActiveVersion(documentId, db);
-    const payload = {
-      ok: true,
-      already_resolved: true,
-      status: edit.status,
-      version_id: doc.current_version_id ?? null,
-      download_url: activeForResolved
-        ? buildDownloadUrl(
-            activeForResolved.storage_path,
-            (doc.filename as string) ?? "document.docx",
-          )
-        : null,
-      remaining_pending: 0,
-    };
-    console.log(`[edit-resolution] returning already-resolved payload`, payload);
-    return void res.status(200).json(payload);
-  }
 
-  const { data: doc, error: docErr } = await db
-    .from("documents")
-    .select("id, current_version_id, user_id, project_id")
-    .eq("id", documentId)
-    .single();
-  console.log(`[edit-resolution] fetched doc`, { doc, docErr });
-  if (!doc)
-    return void res.status(404).json({ detail: "Document not found" });
-  const access = await ensureDocAccess(doc, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Document not found" });
+    const docRow2 = (
+      await db
+        .select({
+          id: documents.id,
+          currentVersionId: documents.currentVersionId,
+          userId: documents.userId,
+          projectId: documents.projectId,
+        })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
+    const doc = docRow2
+      ? {
+          id: docRow2.id,
+          current_version_id: docRow2.currentVersionId,
+          user_id: docRow2.userId,
+          project_id: docRow2.projectId,
+        }
+      : null;
+    console.log(`[edit-resolution] fetched doc`, { doc });
+    if (!doc)
+      return void res.status(404).json({ detail: "Document not found" });
+    const access = await ensureDocAccess(doc, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Document not found" });
 
-  const active = await loadActiveVersion(documentId, db);
-  const latestPath = active?.storage_path ?? null;
-  console.log(`[edit-resolution] resolved latestPath`, {
-    latestPath,
-    current_version_id: doc.current_version_id,
-  });
-  if (!latestPath)
-    return void res.status(404).json({ detail: "No file to edit" });
+    const active = await loadActiveVersion(documentId);
+    const latestPath = active?.storage_path ?? null;
+    console.log(`[edit-resolution] resolved latestPath`, {
+      latestPath,
+      current_version_id: doc.current_version_id,
+    });
+    if (!latestPath)
+      return void res.status(404).json({ detail: "No file to edit" });
 
-  const raw = await downloadFile(latestPath);
-  console.log(`[edit-resolution] downloaded bytes`, {
-    byteLength: raw?.byteLength ?? 0,
-  });
-  if (!raw)
-    return void res.status(404).json({ detail: "Document bytes not available" });
+    const raw = await downloadFile(latestPath);
+    console.log(`[edit-resolution] downloaded bytes`, {
+      byteLength: raw?.byteLength ?? 0,
+    });
+    if (!raw)
+      return void res.status(404).json({ detail: "Document bytes not available" });
 
-  const wIds = [edit.del_w_id, edit.ins_w_id].filter(
-    (v): v is string => typeof v === "string" && v.length > 0,
-  );
-  const { bytes: resolvedBytes, found } = await resolveTrackedChange(
-    Buffer.from(raw),
-    wIds,
-    mode,
-  );
-  console.log(`[edit-resolution] resolveTrackedChange result`, {
-    mode,
-    change_id: edit.change_id,
-    wIds,
-    found,
-    resolvedByteLength: resolvedBytes?.byteLength ?? 0,
-  });
-  if (!found) {
-    console.log(
-      `[edit-resolution] change_id not found in docx — updating status only`,
+    const wIds = [edit.del_w_id, edit.ins_w_id].filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
     );
-    // Still update DB status so the UI reflects the decision — the change
-    // may have been auto-consumed by a previous accept/reject pass.
-    const { error: updErr } = await db
-      .from("document_edits")
-      .update({ status: mode === "accept" ? "accepted" : "rejected", resolved_at: new Date().toISOString() })
-      .eq("id", editId);
-    console.log(`[edit-resolution] status-only update`, { updErr });
-    const { data: filenameRow } = await db
-      .from("documents")
-      .select("filename")
-      .eq("id", documentId)
-      .single();
+    const { bytes: resolvedBytes, found } = await resolveTrackedChange(
+      Buffer.from(raw),
+      wIds,
+      mode,
+    );
+    console.log(`[edit-resolution] resolveTrackedChange result`, {
+      mode,
+      change_id: edit.change_id,
+      wIds,
+      found,
+      resolvedByteLength: resolvedBytes?.byteLength ?? 0,
+    });
+    if (!found) {
+      console.log(
+        `[edit-resolution] change_id not found in docx — updating status only`,
+      );
+      // Still update DB status so the UI reflects the decision — the change
+      // may have been auto-consumed by a previous accept/reject pass.
+      await db
+        .update(documentEdits)
+        .set({
+          status: mode === "accept" ? "accepted" : "rejected",
+          resolvedAt: new Date().toISOString(),
+        })
+        .where(eq(documentEdits.id, editId));
+      console.log(`[edit-resolution] status-only update done`);
+      const filenameRow = (
+        await db
+          .select({ filename: documents.filename })
+          .from(documents)
+          .where(eq(documents.id, documentId))
+          .limit(1)
+      )[0];
+      const payload = {
+        ok: true,
+        version_id: doc.current_version_id,
+        download_url: buildDownloadUrl(
+          latestPath,
+          filenameRow?.filename ?? "document.docx",
+        ),
+        remaining_pending: 0,
+      };
+      console.log(`[edit-resolution] returning not-found payload`, payload);
+      return void res.status(200).json(payload);
+    }
+
+    // Overwrite bytes in place at the current version's storage path —
+    // accept/reject mutates the existing version rather than spawning a
+    // new row. This keeps document_versions lean (one row per assistant
+    // edit, not one per accept/reject click) and avoids the N-versions-
+    // per-doc churn as users resolve pending changes.
+    const ab = resolvedBytes.buffer.slice(
+      resolvedBytes.byteOffset,
+      resolvedBytes.byteOffset + resolvedBytes.byteLength,
+    ) as ArrayBuffer;
+    console.log(`[edit-resolution] overwriting bytes in place`, {
+      latestPath,
+      byteLength: ab.byteLength,
+    });
+    await uploadFile(
+      latestPath,
+      ab,
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    );
+
+    await db
+      .update(documentEdits)
+      .set({
+        status: mode === "accept" ? "accepted" : "rejected",
+        resolvedAt: new Date().toISOString(),
+      })
+      .where(eq(documentEdits.id, editId));
+    console.log(`[edit-resolution] updated document_edits status`, {
+      editId,
+      newStatus: mode === "accept" ? "accepted" : "rejected",
+    });
+
+    const countResult = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(documentEdits)
+      .where(
+        and(
+          eq(documentEdits.documentId, documentId),
+          eq(documentEdits.status, "pending"),
+        ),
+      );
+    const remainingPending = Number(countResult[0]?.count ?? 0);
+    console.log(`[edit-resolution] remaining pending count`, { remainingPending });
+
+    const filenameRow = (
+      await db
+        .select({ filename: documents.filename })
+        .from(documents)
+        .where(eq(documents.id, documentId))
+        .limit(1)
+    )[0];
     const payload = {
       ok: true,
       version_id: doc.current_version_id,
       download_url: buildDownloadUrl(
         latestPath,
-        (filenameRow?.filename as string) ?? "document.docx",
+        filenameRow?.filename ?? "document.docx",
       ),
-      remaining_pending: 0,
+      remaining_pending: remainingPending,
     };
-    console.log(`[edit-resolution] returning not-found payload`, payload);
-    return void res.status(200).json(payload);
+    console.log(`[edit-resolution] returning success payload`, payload);
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
-
-  // Overwrite bytes in place at the current version's storage path —
-  // accept/reject mutates the existing version rather than spawning a
-  // new row. This keeps document_versions lean (one row per assistant
-  // edit, not one per accept/reject click) and avoids the N-versions-
-  // per-doc churn as users resolve pending changes.
-  const ab = resolvedBytes.buffer.slice(
-    resolvedBytes.byteOffset,
-    resolvedBytes.byteOffset + resolvedBytes.byteLength,
-  ) as ArrayBuffer;
-  console.log(`[edit-resolution] overwriting bytes in place`, {
-    latestPath,
-    byteLength: ab.byteLength,
-  });
-  await uploadFile(
-    latestPath,
-    ab,
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  );
-
-  const { error: statusErr } = await db
-    .from("document_edits")
-    .update({
-      status: mode === "accept" ? "accepted" : "rejected",
-      resolved_at: new Date().toISOString(),
-    })
-    .eq("id", editId);
-  console.log(`[edit-resolution] updated document_edits status`, {
-    editId,
-    newStatus: mode === "accept" ? "accepted" : "rejected",
-    statusErr,
-  });
-
-  const { count: remainingPending } = await db
-    .from("document_edits")
-    .select("id", { count: "exact", head: true })
-    .eq("document_id", documentId)
-    .eq("status", "pending");
-  console.log(`[edit-resolution] remaining pending count`, { remainingPending });
-
-  const { data: filenameRow } = await db
-    .from("documents")
-    .select("filename")
-    .eq("id", documentId)
-    .single();
-  const payload = {
-    ok: true,
-    version_id: doc.current_version_id,
-    download_url: buildDownloadUrl(
-      latestPath,
-      (filenameRow?.filename as string) ?? "document.docx",
-    ),
-    remaining_pending: remainingPending ?? 0,
-  };
-  console.log(`[edit-resolution] returning success payload`, payload);
-  res.json(payload);
 }
 
 documentsRouter.post(
@@ -835,7 +1101,6 @@ async function handleDocumentUpload(
   res: import("express").Response,
   userId: string,
   projectId: string | null,
-  db: ReturnType<typeof createServerSupabase>,
 ) {
   const file = req.file;
   if (!file) return void res.status(400).json({ detail: "file is required" });
@@ -852,25 +1117,28 @@ async function handleDocumentUpload(
       });
 
   const content = file.buffer;
-  const { data: doc, error: insertErr } = await db
-    .from("documents")
-    .insert({
-      project_id: projectId,
-      user_id: userId,
-      filename,
-      file_type: suffix,
-      size_bytes: content.byteLength,
-      status: "processing",
-    })
-    .select("*")
-    .single();
-  if (insertErr || !doc)
-    return void res
-      .status(500)
-      .json({ detail: "Failed to create document record" });
-
+  let doc: { id: string; [k: string]: unknown } | null = null;
   try {
-    const docId = doc.id as string;
+    const inserted = (
+      await db
+        .insert(documents)
+        .values({
+          projectId: projectId ?? undefined,
+          userId,
+          filename,
+          fileType: suffix,
+          sizeBytes: content.byteLength,
+          status: "processing",
+        })
+        .returning()
+    )[0];
+    if (!inserted)
+      return void res
+        .status(500)
+        .json({ detail: "Failed to create document record" });
+    doc = inserted as unknown as { id: string; [k: string]: unknown };
+
+    const docId = doc.id;
     const key = storageKey(userId, docId, filename);
     const contentType =
       suffix === "pdf"
@@ -920,48 +1188,68 @@ async function handleDocumentUpload(
     // storage_path / pdf_storage_path live on document_versions now —
     // create the V1 "upload" row and point documents.current_version_id
     // at it.
-    const { data: versionRow, error: verErr } = await db
-      .from("document_versions")
-      .insert({
-        document_id: docId,
-        storage_path: key,
-        pdf_storage_path: pdfStoragePath,
-        source: "upload",
-        version_number: 1,
-        display_name: filename,
-      })
-      .select("id")
-      .single();
-    if (verErr || !versionRow) {
-      throw new Error(
-        `Failed to record upload version: ${verErr?.message ?? "unknown"}`,
-      );
+    const versionRow = (
+      await db
+        .insert(documentVersions)
+        .values({
+          documentId: docId,
+          storagePath: key,
+          pdfStoragePath,
+          source: "upload",
+          versionNumber: 1,
+          displayName: filename,
+        })
+        .returning({ id: documentVersions.id })
+    )[0];
+    if (!versionRow) {
+      throw new Error("Failed to record upload version");
     }
 
     await db
-      .from("documents")
-      .update({
-        current_version_id: versionRow.id,
-        size_bytes: content.byteLength,
-        page_count: pageCount,
-        structure_tree: tree ?? null,
+      .update(documents)
+      .set({
+        currentVersionId: versionRow.id,
+        sizeBytes: content.byteLength,
+        pageCount,
+        structureTree: tree ?? null,
         status: "ready",
-        updated_at: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       })
-      .eq("id", docId);
+      .where(eq(documents.id, docId));
 
-    const { data: updated } = await db
-      .from("documents")
-      .select("*")
-      .eq("id", docId)
-      .single();
+    const updated = (
+      await db
+        .select()
+        .from(documents)
+        .where(eq(documents.id, docId))
+        .limit(1)
+    )[0];
+
     // Surface storage paths to the caller for backward compatibility.
     const responseDoc = updated
-      ? { ...updated, storage_path: key, pdf_storage_path: pdfStoragePath }
-      : updated;
+      ? {
+          id: updated.id,
+          project_id: updated.projectId,
+          user_id: updated.userId,
+          filename: updated.filename,
+          file_type: updated.fileType,
+          size_bytes: updated.sizeBytes,
+          page_count: updated.pageCount,
+          structure_tree: updated.structureTree,
+          status: updated.status,
+          folder_id: updated.folderId,
+          created_at: updated.createdAt,
+          updated_at: updated.updatedAt,
+          current_version_id: updated.currentVersionId,
+          storage_path: key,
+          pdf_storage_path: pdfStoragePath,
+        }
+      : null;
     return void res.status(201).json(responseDoc);
   } catch (e) {
-    await db.from("documents").update({ status: "error" }).eq("id", doc.id);
+    if (doc?.id) {
+      await db.update(documents).set({ status: "error" }).where(eq(documents.id, doc.id as string));
+    }
     return void res
       .status(500)
       .json({ detail: `Document processing failed: ${String(e)}` });
