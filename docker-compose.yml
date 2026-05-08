@@ -1,0 +1,22 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: mike-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-mike}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mike}
+      POSTGRES_DB: ${POSTGRES_DB:-mike}
+    ports:
+      - "54322:5432"
+    volumes:
+      - mike_pg_data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mike} -d ${POSTGRES_DB:-mike}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mike_pg_data:
