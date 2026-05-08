@@ -46,12 +46,17 @@ export default function SignupPage() {
             setLoading(false);
             return;
         }
+        if (password.length > 72) {
+            setError("Password must be at most 72 characters");
+            setLoading(false);
+            return;
+        }
 
         try {
             const res = await fetch("/api/signup", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ email, password, ...(name.trim() ? { name: name.trim() } : {}) }),
+                body: JSON.stringify({ email, password, name, organisation }),
             });
             if (!res.ok) {
                 const { detail } = await res.json().catch(() => ({ detail: "Signup failed" }));
@@ -198,6 +203,7 @@ export default function SignupPage() {
                                 onChange={(e) => setPassword(e.target.value)}
                                 placeholder="Create a password (min. 8 characters)"
                                 required
+                                maxLength={72}
                                 className="w-full"
                             />
                         </div>
