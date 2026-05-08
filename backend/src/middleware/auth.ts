@@ -31,6 +31,9 @@ export async function requireAuth(
 
   let payload: JWT | null;
   try {
+    // The salt MUST match the cookie name. We hard-code the dev cookie name
+    // here, which means decoding the prod __Secure- variant will fail. Address
+    // before deploying to HTTPS — see authjs.dev/reference/nextjs/jwt#decode.
     payload = await decode({ token, secret, salt: COOKIE_NAMES[0] });
   } catch {
     res.status(401).json({ detail: "Invalid session" });
