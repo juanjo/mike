@@ -8,7 +8,7 @@ if (!connectionString) {
   throw new Error("DATABASE_URL is required.");
 }
 
-// Single shared connection pool. `max: 1` is fine for dev; raise in prod.
+// Shared connection pool. Raise max in prod if needed.
 const queryClient = postgres(connectionString, { max: 10 });
 
 export const db = drizzle(queryClient, { schema, logger: false });
