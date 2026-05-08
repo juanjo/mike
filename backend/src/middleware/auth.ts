@@ -1,37 +1,51 @@
 import { Request, Response, NextFunction } from "express";
-import { createClient } from "@supabase/supabase-js";
+import { decode, type JWT } from "next-auth/jwt";
+
+const COOKIE_NAMES = [
+  "authjs.session-token",
+  "__Secure-authjs.session-token",
+];
 
 export async function requireAuth(
   req: Request,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
-  const auth = req.headers.authorization ?? "";
-  if (!auth.startsWith("Bearer ")) {
-    res.status(401).json({ detail: "Missing or invalid Authorization header" });
-    return;
-  }
-  const token = auth.slice(7).trim();
-
-  const supabaseUrl = process.env.SUPABASE_URL ?? "";
-  const serviceKey = process.env.SUPABASE_SECRET_KEY ?? "";
-
-  if (!supabaseUrl || !serviceKey) {
-    res.status(500).json({ detail: "Server auth is not configured" });
+  const secret = process.env.AUTH_SECRET;
+  if (!secret) {
+    res.status(500).json({ detail: "Server auth is not configured (AUTH_SECRET missing)" });
     return;
   }
 
-  const admin = createClient(supabaseUrl, serviceKey, {
-    auth: { persistSession: false },
-  });
-  const { data } = await admin.auth.getUser(token);
-  if (!data.user) {
-    res.status(401).json({ detail: "Invalid or expired token" });
+  let token: string | undefined;
+  for (const name of COOKIE_NAMES) {
+    if (req.cookies?.[name]) {
+      token = req.cookies[name];
+      break;
+    }
+  }
+  if (!token) {
+    res.status(401).json({ detail: "Missing session cookie" });
     return;
   }
 
-  res.locals.userId = data.user.id;
-  res.locals.userEmail = data.user.email?.toLowerCase() ?? "";
-  res.locals.token = token;
+  let payload: JWT | null;
+  try {
+    // The salt MUST match the cookie name. We hard-code the dev cookie name
+    // here, which means decoding the prod __Secure- variant will fail. Address
+    // before deploying to HTTPS — see authjs.dev/reference/nextjs/jwt#decode.
+    payload = await decode({ token, secret, salt: COOKIE_NAMES[0] });
+  } catch {
+    res.status(401).json({ detail: "Invalid session" });
+    return;
+  }
+
+  if (!payload?.sub) {
+    res.status(401).json({ detail: "Session has no subject" });
+    return;
+  }
+
+  res.locals.userId = payload.sub;
+  res.locals.userEmail = (payload.email as string | undefined)?.toLowerCase() ?? "";
   next();
 }

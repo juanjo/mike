@@ -1,7 +1,17 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
-import { createClient } from "@supabase/supabase-js";
+import { db } from "../db/client";
+import {
+  projects as projectsTable,
+  projectSubfolders,
+  documents,
+  documentVersions,
+  chats,
+  tabularReviews,
+  userProfiles,
+} from "../db/schema";
+import { eq, and, ne, inArray, asc, desc, sql, count } from "drizzle-orm";
+import { listAllUsers } from "../lib/users";
 import {
   attachActiveVersionPaths,
   attachLatestVersionNumbers,
@@ -14,61 +24,161 @@ import { singleFileUpload } from "../lib/upload";
 export const projectsRouter = Router();
 const ALLOWED_TYPES = new Set(["pdf", "docx", "doc"]);
 
+// ── Wire-shape helpers ────────────────────────────────────────────────────────
+
+function projectToWire(p: {
+  id: string;
+  userId: string;
+  name: string;
+  cmNumber: string | null;
+  visibility: string;
+  sharedWith: unknown;
+  createdAt: string;
+  updatedAt: string;
+}) {
+  return {
+    id: p.id,
+    user_id: p.userId,
+    name: p.name,
+    cm_number: p.cmNumber,
+    visibility: p.visibility,
+    shared_with: p.sharedWith,
+    created_at: p.createdAt,
+    updated_at: p.updatedAt,
+  };
+}
+
+function docToWire(d: {
+  id: string;
+  projectId: string | null;
+  userId: string;
+  filename: string;
+  fileType: string | null;
+  sizeBytes: number;
+  pageCount: number | null;
+  structureTree: unknown;
+  status: string;
+  folderId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  currentVersionId: string | null;
+  [k: string]: unknown;
+}) {
+  return {
+    id: d.id,
+    project_id: d.projectId,
+    user_id: d.userId,
+    filename: d.filename,
+    file_type: d.fileType,
+    size_bytes: d.sizeBytes,
+    page_count: d.pageCount,
+    structure_tree: d.structureTree,
+    status: d.status,
+    folder_id: d.folderId,
+    created_at: d.createdAt,
+    updated_at: d.updatedAt,
+    current_version_id: d.currentVersionId,
+    // pass through any extra keys attached by attachActiveVersionPaths etc.
+    ...(d.storage_path !== undefined ? { storage_path: d.storage_path } : {}),
+    ...(d.pdf_storage_path !== undefined ? { pdf_storage_path: d.pdf_storage_path } : {}),
+    ...(d.active_version_number !== undefined ? { active_version_number: d.active_version_number } : {}),
+    ...(d.latest_version_number !== undefined ? { latest_version_number: d.latest_version_number } : {}),
+  };
+}
+
+function folderToWire(f: {
+  id: string;
+  projectId: string;
+  userId: string;
+  name: string;
+  parentFolderId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}) {
+  return {
+    id: f.id,
+    project_id: f.projectId,
+    user_id: f.userId,
+    name: f.name,
+    parent_folder_id: f.parentFolderId,
+    created_at: f.createdAt,
+    updated_at: f.updatedAt,
+  };
+}
+
+function chatToWire(c: {
+  id: string;
+  projectId: string | null;
+  userId: string;
+  title: string | null;
+  createdAt: string;
+}) {
+  return {
+    id: c.id,
+    project_id: c.projectId,
+    user_id: c.userId,
+    title: c.title,
+    created_at: c.createdAt,
+  };
+}
+
 // GET /projects
 projectsRouter.get("/", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string;
-  const db = createServerSupabase();
 
-  const { data: ownProjects, error: ownError } = await db
-    .from("projects")
-    .select("*")
-    .eq("user_id", userId)
-    .order("created_at", { ascending: false });
-  if (ownError) return void res.status(500).json({ detail: ownError.message });
+  try {
+    const [ownProjects, sharedProjects] = await Promise.all([
+      db
+        .select()
+        .from(projectsTable)
+        .where(eq(projectsTable.userId, userId))
+        .orderBy(desc(projectsTable.createdAt)),
+      userEmail
+        ? db
+            .select()
+            .from(projectsTable)
+            .where(
+              sql`${projectsTable.sharedWith} @> ${JSON.stringify([userEmail])}::jsonb AND ${projectsTable.userId} != ${userId}`,
+            )
+            .orderBy(desc(projectsTable.createdAt))
+        : Promise.resolve([] as (typeof projectsTable.$inferSelect)[]),
+    ]);
 
-  const { data: sharedProjects, error: sharedError } = userEmail
-    ? await db
-        .from("projects")
-        .select("*")
-        .contains("shared_with", [userEmail])
-        .neq("user_id", userId)
-        .order("created_at", { ascending: false })
-    : { data: [], error: null };
-  if (sharedError)
-    return void res.status(500).json({ detail: sharedError.message });
+    const allProjects = [...ownProjects, ...sharedProjects].sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
 
-  const projects = [...(ownProjects ?? []), ...(sharedProjects ?? [])].sort(
-    (a, b) =>
-      new Date(b.created_at).getTime() - new Date(a.created_at).getTime(),
-  );
-
-  const result = await Promise.all(
-    projects.map(async (p) => {
-      const [docs, chats, reviews] = await Promise.all([
-        db
-          .from("documents")
-          .select("id", { count: "exact", head: true })
-          .eq("project_id", p.id),
-        db
-          .from("chats")
-          .select("id", { count: "exact", head: true })
-          .eq("project_id", p.id),
-        db
-          .from("tabular_reviews")
-          .select("id", { count: "exact", head: true })
-          .eq("project_id", p.id),
-      ]);
-      return {
-        ...p,
-        is_owner: p.user_id === userId,
-        document_count: docs.count ?? 0,
-        chat_count: chats.count ?? 0,
-        review_count: reviews.count ?? 0,
-      };
-    }),
-  );
-  res.json(result);
+    const result = await Promise.all(
+      allProjects.map(async (p) => {
+        const [docCount, chatCount, reviewCount] = await Promise.all([
+          db
+            .select({ cnt: count() })
+            .from(documents)
+            .where(eq(documents.projectId, p.id)),
+          db
+            .select({ cnt: count() })
+            .from(chats)
+            .where(eq(chats.projectId, p.id)),
+          db
+            .select({ cnt: count() })
+            .from(tabularReviews)
+            .where(eq(tabularReviews.projectId, p.id)),
+        ]);
+        return {
+          ...projectToWire(p),
+          is_owner: p.userId === userId,
+          document_count: docCount[0]?.cnt ?? 0,
+          chat_count: chatCount[0]?.cnt ?? 0,
+          review_count: reviewCount[0]?.cnt ?? 0,
+        };
+      }),
+    );
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /projects
@@ -82,19 +192,24 @@ projectsRouter.post("/", requireAuth, async (req, res) => {
   if (!name?.trim())
     return void res.status(400).json({ detail: "name is required" });
 
-  const db = createServerSupabase();
-  const { data, error } = await db
-    .from("projects")
-    .insert({
-      user_id: userId,
-      name: name.trim(),
-      cm_number: cm_number ?? null,
-      shared_with: shared_with ?? [],
-    })
-    .select("*")
-    .single();
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(201).json({ ...data, documents: [] });
+  try {
+    const row = (
+      await db
+        .insert(projectsTable)
+        .values({
+          userId,
+          name: name.trim(),
+          cmNumber: cm_number ?? null,
+          sharedWith: shared_with ?? [],
+        })
+        .returning()
+    )[0];
+    if (!row)
+      return void res.status(500).json({ detail: "Failed to create project" });
+    res.status(201).json({ ...projectToWire(row), documents: [] });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /projects/:projectId
@@ -102,40 +217,60 @@ projectsRouter.get("/:projectId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string;
   const { projectId } = req.params;
-  const db = createServerSupabase();
 
-  const { data: project, error } = await db
-    .from("projects")
-    .select("*")
-    .eq("id", projectId)
-    .single();
-  if (error || !project)
-    return void res.status(404).json({ detail: "Project not found" });
+  try {
+    const project = (
+      await db
+        .select()
+        .from(projectsTable)
+        .where(eq(projectsTable.id, projectId))
+        .limit(1)
+    )[0];
+    if (!project)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  const canAccess =
-    project.user_id === userId ||
-    (userEmail &&
-      Array.isArray(project.shared_with) &&
-      project.shared_with.includes(userEmail));
-  if (!canAccess)
-    return void res.status(404).json({ detail: "Project not found" });
+    const sharedWith = Array.isArray(project.sharedWith)
+      ? (project.sharedWith as string[])
+      : [];
+    const canAccess =
+      project.userId === userId ||
+      (userEmail && sharedWith.includes(userEmail));
+    if (!canAccess)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  const [{ data: docs }, { data: folderData }] = await Promise.all([
-    db.from("documents").select("*").eq("project_id", projectId).order("created_at", { ascending: true }),
-    db.from("project_subfolders").select("*").eq("project_id", projectId).order("created_at", { ascending: true }),
-  ]);
-  const docsTyped = (docs ?? []) as unknown as {
-    id: string;
-    current_version_id?: string | null;
-  }[];
-  await attachLatestVersionNumbers(db, docsTyped);
-  await attachActiveVersionPaths(db, docsTyped);
-  res.json({
-    ...project,
-    is_owner: project.user_id === userId,
-    documents: docsTyped,
-    folders: folderData ?? [],
-  });
+    const [rawDocs, rawFolders] = await Promise.all([
+      db
+        .select()
+        .from(documents)
+        .where(eq(documents.projectId, projectId))
+        .orderBy(asc(documents.createdAt)),
+      db
+        .select()
+        .from(projectSubfolders)
+        .where(eq(projectSubfolders.projectId, projectId))
+        .orderBy(asc(projectSubfolders.createdAt)),
+    ]);
+
+    const docsTyped = rawDocs.map((d) => ({
+      ...d,
+      // snake_case for lib helpers that read current_version_id
+      current_version_id: d.currentVersionId,
+    })) as unknown as { id: string; current_version_id?: string | null }[];
+
+    await attachLatestVersionNumbers(undefined, docsTyped);
+    await attachActiveVersionPaths(undefined, docsTyped);
+
+    res.json({
+      ...projectToWire(project),
+      is_owner: project.userId === userId,
+      documents: (docsTyped as unknown as Record<string, unknown>[]).map(
+        (d) => docToWire(d as Parameters<typeof docToWire>[0]),
+      ),
+      folders: rawFolders.map(folderToWire),
+    });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /projects/:projectId/people
@@ -146,142 +281,182 @@ projectsRouter.get("/:projectId/people", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { projectId } = req.params;
-  const db = createServerSupabase();
 
-  const { data: project } = await db
-    .from("projects")
-    .select("id, user_id, shared_with")
-    .eq("id", projectId)
-    .single();
-  if (!project)
-    return void res.status(404).json({ detail: "Project not found" });
+  try {
+    const project = (
+      await db
+        .select({
+          id: projectsTable.id,
+          userId: projectsTable.userId,
+          sharedWith: projectsTable.sharedWith,
+        })
+        .from(projectsTable)
+        .where(eq(projectsTable.id, projectId))
+        .limit(1)
+    )[0];
+    if (!project)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  const isOwner = project.user_id === userId;
-  const sharedWith = (Array.isArray(project.shared_with)
-    ? (project.shared_with as string[])
-    : []
-  ).map((e) => e.toLowerCase());
-  const isShared =
-    !!userEmail && sharedWith.includes(userEmail.toLowerCase());
-  if (!isOwner && !isShared)
-    return void res.status(404).json({ detail: "Project not found" });
+    const isOwner = project.userId === userId;
+    const sharedWith = (
+      Array.isArray(project.sharedWith)
+        ? (project.sharedWith as string[])
+        : []
+    ).map((e) => e.toLowerCase());
+    const isShared =
+      !!userEmail && sharedWith.includes(userEmail.toLowerCase());
+    if (!isOwner && !isShared)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  // Pull every auth user (matching the lookup endpoint's pattern). For
-  // larger deployments this should page or be replaced with a bulk-by-id
-  // RPC, but it keeps things simple while user counts are modest.
-  const { data: usersData } = await db.auth.admin.listUsers({ perPage: 1000 });
-  const allUsers = usersData?.users ?? [];
-  const userByEmail = new Map<string, { id: string; email: string }>();
-  const userById = new Map<string, { id: string; email: string }>();
-  for (const u of allUsers) {
-    if (!u.email) continue;
-    const lower = u.email.toLowerCase();
-    userByEmail.set(lower, { id: u.id, email: u.email });
-    userById.set(u.id, { id: u.id, email: u.email });
-  }
-
-  const memberUserIds: string[] = [];
-  for (const email of sharedWith) {
-    const u = userByEmail.get(email);
-    if (u) memberUserIds.push(u.id);
-  }
-
-  const profileIds = [
-    project.user_id as string,
-    ...memberUserIds,
-  ].filter((x, i, arr) => arr.indexOf(x) === i);
-
-  const profileByUserId = new Map<
-    string,
-    { display_name: string | null; organisation: string | null }
-  >();
-  if (profileIds.length > 0) {
-    const { data: profiles } = await db
-      .from("user_profiles")
-      .select("user_id, display_name, organisation")
-      .in("user_id", profileIds);
-    for (const p of profiles ?? []) {
-      profileByUserId.set(p.user_id as string, {
-        display_name: (p.display_name as string | null) ?? null,
-        organisation: (p.organisation as string | null) ?? null,
-      });
+    // Pull every auth user via Drizzle. For larger deployments this should
+    // page or be replaced with a bulk-by-id query, but it keeps things simple
+    // while user counts are modest.
+    const allUsers = await listAllUsers();
+    const userByEmail = new Map<string, { id: string; email: string }>();
+    const userById = new Map<string, { id: string; email: string }>();
+    for (const u of allUsers) {
+      if (!u.email) continue;
+      const lower = u.email.toLowerCase();
+      userByEmail.set(lower, { id: u.id, email: u.email });
+      userById.set(u.id, { id: u.id, email: u.email });
     }
+
+    const memberUserIds: string[] = [];
+    for (const email of sharedWith) {
+      const u = userByEmail.get(email);
+      if (u) memberUserIds.push(u.id);
+    }
+
+    const profileIds = [project.userId, ...memberUserIds].filter(
+      (x, i, arr) => arr.indexOf(x) === i,
+    );
+
+    const profileByUserId = new Map<
+      string,
+      { display_name: string | null; organisation: string | null }
+    >();
+    if (profileIds.length > 0) {
+      const profiles = await db
+        .select({
+          userId: userProfiles.userId,
+          displayName: userProfiles.displayName,
+          organisation: userProfiles.organisation,
+        })
+        .from(userProfiles)
+        .where(inArray(userProfiles.userId, profileIds));
+      for (const p of profiles) {
+        profileByUserId.set(p.userId, {
+          display_name: p.displayName ?? null,
+          organisation: p.organisation ?? null,
+        });
+      }
+    }
+
+    const ownerInfo = userById.get(project.userId);
+    const owner = {
+      user_id: project.userId,
+      email: ownerInfo?.email ?? null,
+      display_name: profileByUserId.get(project.userId)?.display_name ?? null,
+    };
+    const members = sharedWith.map((email) => {
+      const u = userByEmail.get(email);
+      const display_name = u
+        ? (profileByUserId.get(u.id)?.display_name ?? null)
+        : null;
+      return { email, display_name };
+    });
+
+    res.json({ owner, members });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
-
-  const ownerInfo = userById.get(project.user_id as string);
-  const owner = {
-    user_id: project.user_id,
-    email: ownerInfo?.email ?? null,
-    display_name:
-      profileByUserId.get(project.user_id as string)?.display_name ?? null,
-  };
-  const members = sharedWith.map((email) => {
-    const u = userByEmail.get(email);
-    const display_name = u
-      ? profileByUserId.get(u.id)?.display_name ?? null
-      : null;
-    return { email, display_name };
-  });
-
-  res.json({ owner, members });
 });
 
 // PATCH /projects/:projectId
 projectsRouter.patch("/:projectId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { projectId } = req.params;
-  const updates: Record<string, unknown> = {};
-  if (req.body.name != null) updates.name = req.body.name;
-  if (req.body.cm_number != null) updates.cm_number = req.body.cm_number;
-  if (Array.isArray(req.body.shared_with)) {
-    // Normalise: lowercase + dedupe + drop empties.
-    const seen = new Set<string>();
-    const cleaned: string[] = [];
-    for (const raw of req.body.shared_with) {
-      if (typeof raw !== "string") continue;
-      const e = raw.trim().toLowerCase();
-      if (!e || seen.has(e)) continue;
-      seen.add(e);
-      cleaned.push(e);
+
+  try {
+    const updates: Partial<typeof projectsTable.$inferInsert> & {
+      updatedAt: string;
+    } = { updatedAt: new Date().toISOString() };
+
+    if (req.body.name != null) updates.name = req.body.name;
+    if (req.body.cm_number != null) updates.cmNumber = req.body.cm_number;
+    if (Array.isArray(req.body.shared_with)) {
+      // Normalise: lowercase + dedupe + drop empties.
+      const seen = new Set<string>();
+      const cleaned: string[] = [];
+      for (const raw of req.body.shared_with) {
+        if (typeof raw !== "string") continue;
+        const e = raw.trim().toLowerCase();
+        if (!e || seen.has(e)) continue;
+        seen.add(e);
+        cleaned.push(e);
+      }
+      updates.sharedWith = cleaned;
     }
-    updates.shared_with = cleaned;
+
+    const row = (
+      await db
+        .update(projectsTable)
+        .set(updates)
+        .where(
+          and(eq(projectsTable.id, projectId), eq(projectsTable.userId, userId)),
+        )
+        .returning()
+    )[0];
+    if (!row)
+      return void res.status(404).json({ detail: "Project not found" });
+
+    const [rawDocs, rawFolders] = await Promise.all([
+      db
+        .select()
+        .from(documents)
+        .where(eq(documents.projectId, projectId))
+        .orderBy(asc(documents.createdAt)),
+      db
+        .select()
+        .from(projectSubfolders)
+        .where(eq(projectSubfolders.projectId, projectId))
+        .orderBy(asc(projectSubfolders.createdAt)),
+    ]);
+
+    const docsTyped = rawDocs.map((d) => ({
+      ...d,
+      current_version_id: d.currentVersionId,
+    })) as unknown as { id: string; current_version_id?: string | null }[];
+
+    await attachActiveVersionPaths(undefined, docsTyped);
+
+    res.json({
+      ...projectToWire(row),
+      documents: (docsTyped as unknown as Record<string, unknown>[]).map(
+        (d) => docToWire(d as Parameters<typeof docToWire>[0]),
+      ),
+      folders: rawFolders.map(folderToWire),
+    });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
-
-  const db = createServerSupabase();
-  const { data, error } = await db
-    .from("projects")
-    .update({ ...updates, updated_at: new Date().toISOString() })
-    .eq("id", projectId)
-    .eq("user_id", userId)
-    .select("*")
-    .single();
-  if (error || !data)
-    return void res.status(404).json({ detail: "Project not found" });
-
-  const [{ data: docs }, { data: folderData }] = await Promise.all([
-    db.from("documents").select("*").eq("project_id", projectId).order("created_at", { ascending: true }),
-    db.from("project_subfolders").select("*").eq("project_id", projectId).order("created_at", { ascending: true }),
-  ]);
-  const docsTyped = (docs ?? []) as unknown as {
-    id: string;
-    current_version_id?: string | null;
-  }[];
-  await attachActiveVersionPaths(db, docsTyped);
-  res.json({ ...data, documents: docsTyped, folders: folderData ?? [] });
 });
 
 // DELETE /projects/:projectId
 projectsRouter.delete("/:projectId", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const { projectId } = req.params;
-  const db = createServerSupabase();
-  const { error } = await db
-    .from("projects")
-    .delete()
-    .eq("id", projectId)
-    .eq("user_id", userId);
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(204).send();
+
+  try {
+    await db
+      .delete(projectsTable)
+      .where(
+        and(eq(projectsTable.id, projectId), eq(projectsTable.userId, userId)),
+      );
+    res.status(204).send();
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // GET /projects/:projectId/documents
@@ -289,23 +464,32 @@ projectsRouter.get("/:projectId/documents", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { projectId } = req.params;
-  const db = createServerSupabase();
 
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Project not found" });
+  try {
+    const access = await checkProjectAccess(projectId, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  const { data: docs } = await db
-    .from("documents")
-    .select("*")
-    .eq("project_id", projectId)
-    .order("created_at", { ascending: true });
-  const docsTyped = (docs ?? []) as unknown as {
-    id: string;
-    current_version_id?: string | null;
-  }[];
-  await attachActiveVersionPaths(db, docsTyped);
-  res.json(docsTyped);
+    const rawDocs = await db
+      .select()
+      .from(documents)
+      .where(eq(documents.projectId, projectId))
+      .orderBy(asc(documents.createdAt));
+
+    const docsTyped = rawDocs.map((d) => ({
+      ...d,
+      current_version_id: d.currentVersionId,
+    })) as unknown as { id: string; current_version_id?: string | null }[];
+
+    await attachActiveVersionPaths(undefined, docsTyped);
+    res.json(
+      (docsTyped as unknown as Record<string, unknown>[]).map((d) =>
+        docToWire(d as Parameters<typeof docToWire>[0]),
+      ),
+    );
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // POST /projects/:projectId/documents/:documentId — assign or copy existing doc into project
@@ -316,123 +500,143 @@ projectsRouter.post(
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { projectId, documentId } = req.params;
-    const db = createServerSupabase();
 
-    const access = await checkProjectAccess(projectId, userId, userEmail, db);
-    if (!access.ok)
-      return void res.status(404).json({ detail: "Project not found" });
+    try {
+      const access = await checkProjectAccess(projectId, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Project not found" });
 
-    // Adding-by-id pulls a doc into the project — only the doc's owner
-    // is allowed to do that, so other people's standalone docs can't be
-    // siphoned into a project the requester happens to share.
-    const { data: doc } = await db
-      .from("documents")
-      .select("*")
-      .eq("id", documentId)
-      .eq("user_id", userId)
-      .single();
-    if (!doc)
-      return void res.status(404).json({ detail: "Document not found" });
-
-    // Already in this project — idempotent
-    if (doc.project_id === projectId) return void res.json(doc);
-
-    if (doc.project_id === null) {
-      // Standalone → assign project_id
-      const { data: updated, error } = await db
-        .from("documents")
-        .update({ project_id: projectId, updated_at: new Date().toISOString() })
-        .eq("id", documentId)
-        .select("*")
-        .single();
-      if (error || !updated)
-        return void res.status(500).json({ detail: "Failed to update document" });
-      return void res.json(updated);
-    } else {
-      // Belongs to another project → duplicate record AND copy the
-      // underlying storage objects so each project's copy is fully
-      // independent (edits/version bumps on one don't leak into the
-      // other).
-      const { data: copy, error } = await db
-        .from("documents")
-        .insert({
-          project_id: projectId,
-          user_id: userId,
-          filename: doc.filename,
-          file_type: doc.file_type,
-          size_bytes: doc.size_bytes,
-          page_count: doc.page_count,
-          structure_tree: doc.structure_tree,
-          status: doc.status,
-        })
-        .select("*")
-        .single();
-      if (error || !copy)
-        return void res.status(500).json({ detail: "Failed to copy document" });
-
-      let copyVersionRowId: string | null = null;
-      if (doc.current_version_id) {
-        const { data: srcV } = await db
-          .from("document_versions")
-          .select(
-            "storage_path, pdf_storage_path, version_number, display_name, source",
+      // Adding-by-id pulls a doc into the project — only the doc's owner
+      // is allowed to do that, so other people's standalone docs can't be
+      // siphoned into a project the requester happens to share.
+      const doc = (
+        await db
+          .select()
+          .from(documents)
+          .where(
+            and(eq(documents.id, documentId), eq(documents.userId, userId)),
           )
-          .eq("id", doc.current_version_id)
-          .single();
-        if (srcV?.storage_path) {
-          const srcBytes = await downloadFile(srcV.storage_path);
-          if (!srcBytes) {
-            return void res
-              .status(500)
-              .json({ detail: "Failed to read source document bytes" });
-          }
-          const newKey = storageKey(userId, copy.id as string, doc.filename);
-          const contentType =
-            doc.file_type === "pdf"
-              ? "application/pdf"
-              : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
-          await uploadFile(newKey, srcBytes, contentType);
+          .limit(1)
+      )[0];
+      if (!doc)
+        return void res.status(404).json({ detail: "Document not found" });
 
-          // PDFs share one object for source + display rendition. DOCX
-          // store the converted PDF at a separate `converted-pdfs/` key —
-          // copy that too if it exists so the copy renders without going
-          // back through libreoffice.
-          let newPdfPath: string | null = null;
-          if (srcV.pdf_storage_path) {
-            if (srcV.pdf_storage_path === srcV.storage_path) {
-              newPdfPath = newKey;
-            } else {
-              const pdfBytes = await downloadFile(srcV.pdf_storage_path);
-              if (pdfBytes) {
-                const newPdfKey = convertedPdfKey(userId, copy.id as string);
-                await uploadFile(newPdfKey, pdfBytes, "application/pdf");
-                newPdfPath = newPdfKey;
+      // Already in this project — idempotent
+      if (doc.projectId === projectId)
+        return void res.json(docToWire({ ...doc, current_version_id: doc.currentVersionId } as Parameters<typeof docToWire>[0]));
+
+      if (doc.projectId === null) {
+        // Standalone → assign project_id
+        const updated = (
+          await db
+            .update(documents)
+            .set({ projectId, updatedAt: new Date().toISOString() })
+            .where(eq(documents.id, documentId))
+            .returning()
+        )[0];
+        if (!updated)
+          return void res
+            .status(500)
+            .json({ detail: "Failed to update document" });
+        return void res.json(docToWire({ ...updated, current_version_id: updated.currentVersionId } as Parameters<typeof docToWire>[0]));
+      } else {
+        // Belongs to another project → duplicate record AND copy the
+        // underlying storage objects so each project's copy is fully
+        // independent (edits/version bumps on one don't leak into the
+        // other).
+        const copy = (
+          await db
+            .insert(documents)
+            .values({
+              projectId,
+              userId,
+              filename: doc.filename,
+              fileType: doc.fileType,
+              sizeBytes: doc.sizeBytes,
+              pageCount: doc.pageCount,
+              structureTree: doc.structureTree,
+              status: doc.status,
+            })
+            .returning()
+        )[0];
+        if (!copy)
+          return void res
+            .status(500)
+            .json({ detail: "Failed to copy document" });
+
+        let copyVersionRowId: string | null = null;
+        if (doc.currentVersionId) {
+          const srcV = (
+            await db
+              .select({
+                storagePath: documentVersions.storagePath,
+                pdfStoragePath: documentVersions.pdfStoragePath,
+                versionNumber: documentVersions.versionNumber,
+                displayName: documentVersions.displayName,
+                source: documentVersions.source,
+              })
+              .from(documentVersions)
+              .where(eq(documentVersions.id, doc.currentVersionId))
+              .limit(1)
+          )[0];
+          if (srcV?.storagePath) {
+            const srcBytes = await downloadFile(srcV.storagePath);
+            if (!srcBytes) {
+              return void res
+                .status(500)
+                .json({ detail: "Failed to read source document bytes" });
+            }
+            const newKey = storageKey(userId, copy.id, doc.filename);
+            const contentType =
+              doc.fileType === "pdf"
+                ? "application/pdf"
+                : "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            await uploadFile(newKey, srcBytes, contentType);
+
+            // PDFs share one object for source + display rendition. DOCX
+            // store the converted PDF at a separate `converted-pdfs/` key —
+            // copy that too if it exists so the copy renders without going
+            // back through libreoffice.
+            let newPdfPath: string | null = null;
+            if (srcV.pdfStoragePath) {
+              if (srcV.pdfStoragePath === srcV.storagePath) {
+                newPdfPath = newKey;
+              } else {
+                const pdfBytes = await downloadFile(srcV.pdfStoragePath);
+                if (pdfBytes) {
+                  const newPdfKey = convertedPdfKey(userId, copy.id);
+                  await uploadFile(newPdfKey, pdfBytes, "application/pdf");
+                  newPdfPath = newPdfKey;
+                }
               }
             }
-          }
 
-          const { data: newV } = await db
-            .from("document_versions")
-            .insert({
-              document_id: copy.id,
-              storage_path: newKey,
-              pdf_storage_path: newPdfPath,
-              source: (srcV.source as string | null) ?? "upload",
-              version_number: srcV.version_number ?? 1,
-              display_name: srcV.display_name ?? doc.filename,
-            })
-            .select("id")
-            .single();
-          copyVersionRowId = (newV?.id as string | null) ?? null;
-          if (copyVersionRowId) {
-            await db
-              .from("documents")
-              .update({ current_version_id: copyVersionRowId })
-              .eq("id", copy.id);
+            const newV = (
+              await db
+                .insert(documentVersions)
+                .values({
+                  documentId: copy.id,
+                  storagePath: newKey,
+                  pdfStoragePath: newPdfPath,
+                  source: srcV.source ?? "upload",
+                  versionNumber: srcV.versionNumber ?? 1,
+                  displayName: srcV.displayName ?? doc.filename,
+                })
+                .returning({ id: documentVersions.id })
+            )[0];
+            copyVersionRowId = newV?.id ?? null;
+            if (copyVersionRowId) {
+              await db
+                .update(documents)
+                .set({ currentVersionId: copyVersionRowId })
+                .where(eq(documents.id, copy.id));
+            }
           }
         }
+        return void res.status(201).json(docToWire({ ...copy, current_version_id: copy.currentVersionId } as Parameters<typeof docToWire>[0]));
       }
-      return void res.status(201).json(copy);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
     }
   },
 );
@@ -446,13 +650,16 @@ projectsRouter.post(
     const userId = res.locals.userId as string;
     const userEmail = res.locals.userEmail as string | undefined;
     const { projectId } = req.params;
-    const db = createServerSupabase();
 
-    const access = await checkProjectAccess(projectId, userId, userEmail, db);
-    if (!access.ok)
-      return void res.status(404).json({ detail: "Project not found" });
+    try {
+      const access = await checkProjectAccess(projectId, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Project not found" });
 
-    await handleDocumentUpload(req, res, userId, projectId, db);
+      await handleDocumentUpload(req, res, userId, projectId);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
   },
 );
 
@@ -465,19 +672,22 @@ projectsRouter.get("/:projectId/chats", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { projectId } = req.params;
-  const db = createServerSupabase();
 
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok)
-    return void res.status(404).json({ detail: "Project not found" });
+  try {
+    const access = await checkProjectAccess(projectId, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  const { data, error } = await db
-    .from("chats")
-    .select("*")
-    .eq("project_id", projectId)
-    .order("created_at", { ascending: false });
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.json(data ?? []);
+    const rows = await db
+      .select()
+      .from(chats)
+      .where(eq(chats.projectId, projectId))
+      .orderBy(desc(chats.createdAt));
+
+    res.json(rows.map(chatToWire));
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+  }
 });
 
 // ── Folder routes ─────────────────────────────────────────────────────────────
@@ -487,108 +697,194 @@ projectsRouter.post("/:projectId/folders", requireAuth, async (req, res) => {
   const userId = res.locals.userId as string;
   const userEmail = res.locals.userEmail as string | undefined;
   const { projectId } = req.params;
-  const { name, parent_folder_id } = req.body as { name: string; parent_folder_id?: string | null };
-  if (!name?.trim()) return void res.status(400).json({ detail: "name is required" });
+  const { name, parent_folder_id } = req.body as {
+    name: string;
+    parent_folder_id?: string | null;
+  };
+  if (!name?.trim())
+    return void res.status(400).json({ detail: "name is required" });
 
-  const db = createServerSupabase();
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok) return void res.status(404).json({ detail: "Project not found" });
+  try {
+    const access = await checkProjectAccess(projectId, userId, userEmail);
+    if (!access.ok)
+      return void res.status(404).json({ detail: "Project not found" });
 
-  // Verify parent folder belongs to this project
-  if (parent_folder_id) {
-    const { data: parent } = await db.from("project_subfolders").select("id").eq("id", parent_folder_id).eq("project_id", projectId).single();
-    if (!parent) return void res.status(404).json({ detail: "Parent folder not found" });
+    // Verify parent folder belongs to this project
+    if (parent_folder_id) {
+      const parent = (
+        await db
+          .select({ id: projectSubfolders.id })
+          .from(projectSubfolders)
+          .where(
+            and(
+              eq(projectSubfolders.id, parent_folder_id),
+              eq(projectSubfolders.projectId, projectId),
+            ),
+          )
+          .limit(1)
+      )[0];
+      if (!parent)
+        return void res
+          .status(404)
+          .json({ detail: "Parent folder not found" });
+    }
+
+    const row = (
+      await db
+        .insert(projectSubfolders)
+        .values({
+          projectId,
+          userId,
+          name: name.trim(),
+          parentFolderId: parent_folder_id ?? null,
+        })
+        .returning()
+    )[0];
+    if (!row)
+      return void res.status(500).json({ detail: "Failed to create folder" });
+    res.status(201).json(folderToWire(row));
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
   }
-
-  const { data, error } = await db.from("project_subfolders").insert({
-    project_id: projectId,
-    user_id: userId,
-    name: name.trim(),
-    parent_folder_id: parent_folder_id ?? null,
-  }).select("*").single();
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(201).json(data);
 });
 
 // PATCH /projects/:projectId/folders/:folderId
-projectsRouter.patch("/:projectId/folders/:folderId", requireAuth, async (req, res) => {
-  const userId = res.locals.userId as string;
-  const userEmail = res.locals.userEmail as string | undefined;
-  const { projectId, folderId } = req.params;
-  const body = req.body as { name?: string; parent_folder_id?: string | null };
+projectsRouter.patch(
+  "/:projectId/folders/:folderId",
+  requireAuth,
+  async (req, res) => {
+    const userId = res.locals.userId as string;
+    const userEmail = res.locals.userEmail as string | undefined;
+    const { projectId, folderId } = req.params;
+    const body = req.body as { name?: string; parent_folder_id?: string | null };
 
-  const db = createServerSupabase();
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok) return void res.status(404).json({ detail: "Project not found" });
+    try {
+      const access = await checkProjectAccess(projectId, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Project not found" });
 
-  const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-  if (body.name != null) updates.name = body.name.trim();
-  if ("parent_folder_id" in body) {
-    // Cycle check: walk up the tree from the proposed parent to ensure folderId is not an ancestor
-    if (body.parent_folder_id) {
-      let cur: string | null = body.parent_folder_id;
-      while (cur) {
-        if (cur === folderId) return void res.status(400).json({ detail: "Cannot move a folder into itself or a descendant" });
-        const { data: p }: { data: { parent_folder_id: string | null } | null } =
-          await db.from("project_subfolders").select("parent_folder_id").eq("id", cur).single();
-        cur = p?.parent_folder_id ?? null;
+      const updates: Partial<typeof projectSubfolders.$inferInsert> & {
+        updatedAt: string;
+      } = { updatedAt: new Date().toISOString() };
+      if (body.name != null) updates.name = body.name.trim();
+      if ("parent_folder_id" in body) {
+        // Cycle check: walk up the tree from the proposed parent to ensure folderId is not an ancestor
+        if (body.parent_folder_id) {
+          let cur: string | null = body.parent_folder_id;
+          while (cur) {
+            if (cur === folderId)
+              return void res.status(400).json({
+                detail:
+                  "Cannot move a folder into itself or a descendant",
+              });
+            const parentRows: { parentFolderId: string | null }[] = await db
+              .select({ parentFolderId: projectSubfolders.parentFolderId })
+              .from(projectSubfolders)
+              .where(eq(projectSubfolders.id, cur))
+              .limit(1);
+            cur = parentRows[0]?.parentFolderId ?? null;
+          }
+        }
+        updates.parentFolderId = body.parent_folder_id ?? null;
       }
-    }
-    updates.parent_folder_id = body.parent_folder_id ?? null;
-  }
 
-  const { data, error } = await db.from("project_subfolders")
-    .update(updates)
-    .eq("id", folderId).eq("project_id", projectId)
-    .select("*").single();
-  if (error || !data) return void res.status(404).json({ detail: "Folder not found" });
-  res.json(data);
-});
+      const row = (
+        await db
+          .update(projectSubfolders)
+          .set(updates)
+          .where(
+            and(
+              eq(projectSubfolders.id, folderId),
+              eq(projectSubfolders.projectId, projectId),
+            ),
+          )
+          .returning()
+      )[0];
+      if (!row)
+        return void res.status(404).json({ detail: "Folder not found" });
+      res.json(folderToWire(row));
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
+  },
+);
 
 // DELETE /projects/:projectId/folders/:folderId
-projectsRouter.delete("/:projectId/folders/:folderId", requireAuth, async (req, res) => {
-  const userId = res.locals.userId as string;
-  const userEmail = res.locals.userEmail as string | undefined;
-  const { projectId, folderId } = req.params;
-  const db = createServerSupabase();
+projectsRouter.delete(
+  "/:projectId/folders/:folderId",
+  requireAuth,
+  async (req, res) => {
+    const userId = res.locals.userId as string;
+    const userEmail = res.locals.userEmail as string | undefined;
+    const { projectId, folderId } = req.params;
 
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok) return void res.status(404).json({ detail: "Project not found" });
+    try {
+      const access = await checkProjectAccess(projectId, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Project not found" });
 
-  // Move direct documents to root before cascade-deleting subfolders
-  await db.from("documents").update({ folder_id: null }).eq("folder_id", folderId);
+      // Move direct documents to root before cascade-deleting subfolders
+      await db
+        .update(documents)
+        .set({ folderId: null })
+        .where(eq(documents.folderId, folderId));
 
-  const { error } = await db.from("project_subfolders")
-    .delete().eq("id", folderId).eq("project_id", projectId);
-  if (error) return void res.status(500).json({ detail: error.message });
-  res.status(204).send();
-});
+      await db
+        .delete(projectSubfolders)
+        .where(
+          and(
+            eq(projectSubfolders.id, folderId),
+            eq(projectSubfolders.projectId, projectId),
+          ),
+        );
+      res.status(204).send();
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
+  },
+);
 
 // PATCH /projects/:projectId/documents/:documentId/folder — move doc to a folder
-projectsRouter.patch("/:projectId/documents/:documentId/folder", requireAuth, async (req, res) => {
-  const userId = res.locals.userId as string;
-  const userEmail = res.locals.userEmail as string | undefined;
-  const { projectId, documentId } = req.params;
-  const { folder_id } = req.body as { folder_id: string | null };
+projectsRouter.patch(
+  "/:projectId/documents/:documentId/folder",
+  requireAuth,
+  async (req, res) => {
+    const userId = res.locals.userId as string;
+    const userEmail = res.locals.userEmail as string | undefined;
+    const { projectId, documentId } = req.params;
+    const { folder_id } = req.body as { folder_id: string | null };
 
-  const db = createServerSupabase();
-  const access = await checkProjectAccess(projectId, userId, userEmail, db);
-  if (!access.ok) return void res.status(404).json({ detail: "Project not found" });
+    try {
+      const access = await checkProjectAccess(projectId, userId, userEmail);
+      if (!access.ok)
+        return void res.status(404).json({ detail: "Project not found" });
 
-  const { data, error } = await db.from("documents")
-    .update({ folder_id: folder_id ?? null, updated_at: new Date().toISOString() })
-    .eq("id", documentId).eq("project_id", projectId)
-    .select("*").single();
-  if (error || !data) return void res.status(404).json({ detail: "Document not found" });
-  res.json(data);
-});
+      const row = (
+        await db
+          .update(documents)
+          .set({ folderId: folder_id ?? null, updatedAt: new Date().toISOString() })
+          .where(
+            and(
+              eq(documents.id, documentId),
+              eq(documents.projectId, projectId),
+            ),
+          )
+          .returning()
+      )[0];
+      if (!row)
+        return void res.status(404).json({ detail: "Document not found" });
+      res.json(docToWire({ ...row, current_version_id: row.currentVersionId } as Parameters<typeof docToWire>[0]));
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
+    }
+  },
+);
 
 export async function handleDocumentUpload(
   req: import("express").Request,
   res: import("express").Response,
   userId: string,
   projectId: string | null,
-  db: ReturnType<typeof createServerSupabase>,
 ) {
   const file = req.file;
   if (!file) return void res.status(400).json({ detail: "file is required" });
@@ -598,33 +894,33 @@ export async function handleDocumentUpload(
     ? filename.split(".").pop()!.toLowerCase()
     : "";
   if (!ALLOWED_TYPES.has(suffix))
-    return void res
-      .status(400)
-      .json({
-        detail: `Unsupported file type: ${suffix}. Allowed: pdf, docx, doc`,
-      });
+    return void res.status(400).json({
+      detail: `Unsupported file type: ${suffix}. Allowed: pdf, docx, doc`,
+    });
 
   const content = file.buffer;
-  const { data: doc, error: insertErr } = await db
-    .from("documents")
-    .insert({
-      project_id: projectId,
-      user_id: userId,
-      filename,
-      file_type: suffix,
-      size_bytes: content.byteLength,
-      status: "processing",
-    })
-    .select("*")
-    .single();
 
-  if (insertErr || !doc)
+  const doc = (
+    await db
+      .insert(documents)
+      .values({
+        projectId: projectId ?? null,
+        userId,
+        filename,
+        fileType: suffix,
+        sizeBytes: content.byteLength,
+        status: "processing",
+      })
+      .returning()
+  )[0];
+
+  if (!doc)
     return void res
       .status(500)
       .json({ detail: "Failed to create document record" });
 
   try {
-    const docId = doc.id as string;
+    const docId = doc.id;
     const key = storageKey(userId, docId, filename);
     const contentType =
       suffix === "pdf"
@@ -673,51 +969,55 @@ export async function handleDocumentUpload(
 
     // Storage paths live on document_versions — create the V1 row and
     // point documents.current_version_id at it.
-    const { data: versionRow, error: verErr } = await db
-      .from("document_versions")
-      .insert({
-        document_id: docId,
-        storage_path: key,
-        pdf_storage_path: pdfStoragePath,
-        source: "upload",
-        version_number: 1,
-        display_name: filename,
-      })
-      .select("id")
-      .single();
-    if (verErr || !versionRow) {
-      throw new Error(
-        `Failed to record upload version: ${verErr?.message ?? "unknown"}`,
-      );
+    const versionRow = (
+      await db
+        .insert(documentVersions)
+        .values({
+          documentId: docId,
+          storagePath: key,
+          pdfStoragePath: pdfStoragePath,
+          source: "upload",
+          versionNumber: 1,
+          displayName: filename,
+        })
+        .returning({ id: documentVersions.id })
+    )[0];
+    if (!versionRow) {
+      throw new Error("Failed to record upload version");
     }
 
     await db
-      .from("documents")
-      .update({
-        current_version_id: versionRow.id,
-        size_bytes: content.byteLength,
-        page_count: pageCount,
-        structure_tree: tree ?? null,
+      .update(documents)
+      .set({
+        currentVersionId: versionRow.id,
+        sizeBytes: content.byteLength,
+        pageCount: pageCount,
+        structureTree: tree ?? null,
         status: "ready",
-        updated_at: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
       })
-      .eq("id", docId);
+      .where(eq(documents.id, docId));
 
-    const { data: updated } = await db
-      .from("documents")
-      .select("*")
-      .eq("id", docId)
-      .single();
+    const updated = (
+      await db
+        .select()
+        .from(documents)
+        .where(eq(documents.id, docId))
+        .limit(1)
+    )[0];
     const responseDoc = updated
       ? {
-            ...updated,
-            storage_path: key,
-            pdf_storage_path: pdfStoragePath,
+          ...docToWire({ ...updated, current_version_id: updated.currentVersionId } as Parameters<typeof docToWire>[0]),
+          storage_path: key,
+          pdf_storage_path: pdfStoragePath,
         }
       : updated;
     return void res.status(201).json(responseDoc);
   } catch (e) {
-    await db.from("documents").update({ status: "error" }).eq("id", doc.id);
+    await db
+      .update(documents)
+      .set({ status: "error" })
+      .where(eq(documents.id, doc.id));
     return void res
       .status(500)
       .json({ detail: `Document processing failed: ${String(e)}` });

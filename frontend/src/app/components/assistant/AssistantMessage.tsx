@@ -16,7 +16,6 @@ import type {
 } from "../shared/types";
 import { EditCard, applyOptimisticResolution } from "./EditCard";
 import { PreResponseWrapper } from "../shared/PreResponseWrapper";
-import { supabase } from "@/lib/supabase";
 
 /**
  * Card rendered above the per-edit EditCards when a message produced
@@ -75,13 +74,6 @@ function BulkEditActions({
         setBusy(verb);
         setProgress({ done: 0, total: pending.length });
         try {
-            const {
-                data: { session },
-            } = await supabase.auth.getSession();
-            const token = session?.access_token;
-            const apiBase =
-                process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001";
-
             // Sequential so the per-document version counter advances in a
             // predictable order and the viewer doesn't race between bumps.
             let done = 0;
@@ -104,12 +96,10 @@ function BulkEditActions({
                 }
                 try {
                     const resp = await fetch(
-                        `${apiBase}/single-documents/${annotation.document_id}/edits/${annotation.edit_id}/${verb}`,
+                        `/api/backend/single-documents/${annotation.document_id}/edits/${annotation.edit_id}/${verb}`,
                         {
                             method: "POST",
-                            headers: token
-                                ? { Authorization: `Bearer ${token}` }
-                                : undefined,
+                            credentials: "include",
                         },
                     );
                     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -602,13 +592,10 @@ function DocDownloadBlock({
     // older saved download filenames — the version is surfaced as a
     // separate tag now.
     const basename = rawBasename.replace(/\s*\[Edited V\d+\]\s*$/, "").trim();
-    // Only backend-relative URLs are accepted. The download fetch carries
-    // the user's bearer token, so any absolute URL from tool output is
-    // refused to keep the token from leaking off-origin.
-    const API_BASE =
-        process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001";
+    // Only backend-relative URLs are accepted. Route through the Next.js
+    // rewrite so the auth cookie is forwarded automatically.
     const isSafeHref = download_url.startsWith("/");
-    const href = isSafeHref ? `${API_BASE}${download_url}` : null;
+    const href = isSafeHref ? `/api/backend${download_url}` : null;
     const [busy, setBusy] = useState(false);
 
     const handleDownload = async (e?: {
@@ -620,13 +607,7 @@ function DocDownloadBlock({
         if (busy || isReloading || !href) return;
         setBusy(true);
         try {
-            const {
-                data: { session },
-            } = await supabase.auth.getSession();
-            const token = session?.access_token;
-            const resp = await fetch(href, {
-                headers: token ? { Authorization: `Bearer ${token}` } : {},
-            });
+            const resp = await fetch(href, { credentials: "include" });
             if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
             const blob = await resp.blob();
             const blobUrl = URL.createObjectURL(blob);

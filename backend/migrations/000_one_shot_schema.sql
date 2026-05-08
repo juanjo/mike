@@ -1,3 +1,13 @@
+-- DEPRECATED — KEPT FOR HISTORICAL REFERENCE ONLY.
+-- The active schema is now managed by Drizzle migrations under `backend/drizzle/`.
+-- Do not apply this file to a fresh database. See:
+--   docs/superpowers/specs/2026-05-08-local-postgres-design.md
+--   docs/superpowers/plans/2026-05-08-local-postgres-foundation.md
+--   docs/superpowers/plans/2026-05-08-local-postgres-migration.md (this plan)
+--
+-- Original Supabase one-shot schema follows.
+--
+
 -- Mike one-shot Supabase schema
 -- Based on supabase-migration.sql plus the later backend/migrations/*.sql files.
 -- Use this for a fresh Supabase database. Existing deployments should continue

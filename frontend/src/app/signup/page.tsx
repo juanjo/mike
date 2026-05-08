@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import { signIn } from "next-auth/react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import Link from "next/link";
@@ -41,48 +41,37 @@ export default function SignupPage() {
         }
 
         // Validate password length
-        if (password.length < 6) {
-            setError("Password must be at least 6 characters");
+        if (password.length < 8) {
+            setError("Password must be at least 8 characters");
+            setLoading(false);
+            return;
+        }
+        if (password.length > 72) {
+            setError("Password must be at most 72 characters");
             setLoading(false);
             return;
         }
 
         try {
-            const { data, error } = await supabase.auth.signUp({
-                email,
-                password,
+            const res = await fetch("/api/signup", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email, password, name, organisation }),
             });
-
-            if (error) throw error;
-
-            if (data.session) {
-                const trimmedName = name.trim();
-                const trimmedOrg = organisation.trim();
-                if (trimmedName || trimmedOrg) {
-                    // The handle_new_user DB trigger creates the
-                    // user_profiles row synchronously on auth.users insert,
-                    // so we UPDATE rather than upsert — RLS permits update
-                    // of the user's own row but blocks self-INSERT.
-                    const { error: profileError } = await supabase
-                        .from("user_profiles")
-                        .update({
-                            ...(trimmedName && { display_name: trimmedName }),
-                            ...(trimmedOrg && { organisation: trimmedOrg }),
-                            updated_at: new Date().toISOString(),
-                        })
-                        .eq("user_id", data.session.user.id);
-                    if (profileError) {
-                        console.error(
-                            "[signup] failed to persist profile fields",
-                            profileError,
-                        );
-                    }
-                }
+            if (!res.ok) {
+                const { detail } = await res.json().catch(() => ({ detail: "Signup failed" }));
+                setError(detail);
+                return;
             }
-            setSuccess(true);
-            setTimeout(() => {
-                router.push("/assistant");
-            }, 2000);
+            const signInResult = await signIn("credentials", { email, password, redirect: false });
+            if (signInResult?.ok) {
+                setSuccess(true);
+                setTimeout(() => {
+                    router.push("/assistant");
+                }, 2000);
+            } else {
+                setError(signInResult?.error ?? "Login after signup failed");
+            }
         } catch (error: any) {
             setError(error.message || "An error occurred during signup");
         } finally {
@@ -212,8 +201,9 @@ export default function SignupPage() {
                                 type="password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
-                                placeholder="Create a password (min. 6 characters)"
+                                placeholder="Create a password (min. 8 characters)"
                                 required
+                                maxLength={72}
                                 className="w-full"
                             />
                         </div>

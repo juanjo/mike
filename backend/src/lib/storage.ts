@@ -1,12 +1,20 @@
 /**
- * Cloudflare R2 storage utilities for Mike document management.
- * R2 is S3-compatible — uses @aws-sdk/client-s3.
+ * S3-compatible object storage utilities for Mike document management.
+ * Uses @aws-sdk/client-s3, which works against any S3-compatible
+ * provider: Cloudflare R2 (prod), MinIO (local dev), AWS S3, or
+ * DigitalOcean Spaces — all driven by env vars.
  *
  * Required env vars:
- *   R2_ENDPOINT_URL     — https://<account-id>.r2.cloudflarestorage.com
- *   R2_ACCESS_KEY_ID    — R2 API token (Access Key ID)
- *   R2_SECRET_ACCESS_KEY — R2 API token (Secret Access Key)
- *   R2_BUCKET_NAME      — bucket name (default: "mike")
+ *   R2_ENDPOINT_URL       — provider endpoint (e.g. http://localhost:9000 for MinIO)
+ *   R2_ACCESS_KEY_ID      — access key
+ *   R2_SECRET_ACCESS_KEY  — secret key
+ *   R2_BUCKET_NAME        — bucket name (default: "mike")
+ *
+ * Optional env vars:
+ *   R2_REGION             — region string (default: "auto", which is R2's convention;
+ *                           use "us-east-1" for MinIO / DO Spaces, real region for AWS)
+ *   R2_FORCE_PATH_STYLE   — "true" to use path-style addressing (required for MinIO
+ *                           on localhost; default: false, correct for R2)
  */
 
 import {
@@ -19,12 +27,13 @@ import { getSignedUrl as awsGetSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 function getClient(): S3Client {
   return new S3Client({
-    region: "auto",
+    region: process.env.R2_REGION ?? "auto",
     endpoint: process.env.R2_ENDPOINT_URL!,
     credentials: {
       accessKeyId: process.env.R2_ACCESS_KEY_ID!,
       secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
     },
+    forcePathStyle: process.env.R2_FORCE_PATH_STYLE === "true",
   });
 }
 

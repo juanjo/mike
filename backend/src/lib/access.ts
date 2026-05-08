@@ -11,9 +11,9 @@
  * owner-only (delete, rename, member management).
  */
 
-import type { createServerSupabase } from "./supabase";
-
-type Db = ReturnType<typeof createServerSupabase>;
+import { db } from "../db/client";
+import { projects } from "../db/schema";
+import { eq, sql } from "drizzle-orm";
 
 export type ProjectAccess =
     | {
@@ -27,22 +27,25 @@ export type ProjectAccess =
       }
     | { ok: false };
 
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function checkProjectAccess(
     projectId: string,
     userId: string,
     userEmail: string | null | undefined,
-    db: Db,
+    _db?: unknown,
 ): Promise<ProjectAccess> {
-    const { data: project } = await db
-        .from("projects")
-        .select("id, user_id, shared_with")
-        .eq("id", projectId)
-        .single();
+    const project = (
+        await db
+            .select({ id: projects.id, userId: projects.userId, sharedWith: projects.sharedWith })
+            .from(projects)
+            .where(eq(projects.id, projectId))
+            .limit(1)
+    )[0];
     if (!project) return { ok: false };
-    const proj = project as {
-        id: string;
-        user_id: string;
-        shared_with: string[] | null;
+    const proj = {
+        id: project.id,
+        user_id: project.userId,
+        shared_with: Array.isArray(project.sharedWith) ? (project.sharedWith as string[]) : null,
     };
     if (proj.user_id === userId) {
         return { ok: true, isOwner: true, project: proj };
@@ -68,7 +71,7 @@ export async function ensureDocAccess(
     doc: { user_id: string; project_id: string | null },
     userId: string,
     userEmail: string | null | undefined,
-    db: Db,
+    _db?: unknown,
 ): Promise<{ ok: true; isOwner: boolean } | { ok: false }> {
     if (doc.user_id === userId) return { ok: true, isOwner: true };
     if (!doc.project_id) return { ok: false };
@@ -76,7 +79,6 @@ export async function ensureDocAccess(
         doc.project_id,
         userId,
         userEmail,
-        db,
     );
     if (access.ok) return { ok: true, isOwner: false };
     return { ok: false };
@@ -99,7 +101,7 @@ export async function ensureReviewAccess(
     },
     userId: string,
     userEmail: string | null | undefined,
-    db: Db,
+    _db?: unknown,
 ): Promise<{ ok: true; isOwner: boolean } | { ok: false }> {
     if (review.user_id === userId) return { ok: true, isOwner: true };
     const email = (userEmail ?? "").toLowerCase();
@@ -113,7 +115,6 @@ export async function ensureReviewAccess(
         review.project_id,
         userId,
         userEmail,
-        db,
     );
     if (access.ok) return { ok: true, isOwner: false };
     return { ok: false };
@@ -127,20 +128,21 @@ export async function ensureReviewAccess(
 export async function listAccessibleProjectIds(
     userId: string,
     userEmail: string | null | undefined,
-    db: Db,
+    _db?: unknown,
 ): Promise<string[]> {
-    const [{ data: own }, { data: shared }] = await Promise.all([
-        db.from("projects").select("id").eq("user_id", userId),
+    const [ownRows, sharedRows] = await Promise.all([
+        db.select({ id: projects.id }).from(projects).where(eq(projects.userId, userId)),
         userEmail
             ? db
-                  .from("projects")
-                  .select("id")
-                  .contains("shared_with", [userEmail])
-                  .neq("user_id", userId)
-            : Promise.resolve({ data: [] as { id: string }[] }),
+                  .select({ id: projects.id })
+                  .from(projects)
+                  .where(
+                      sql`${projects.sharedWith} @> ${JSON.stringify([userEmail])}::jsonb AND ${projects.userId} != ${userId}`,
+                  )
+            : Promise.resolve([] as { id: string }[]),
     ]);
     const ids = new Set<string>();
-    for (const p of (own ?? []) as { id: string }[]) ids.add(p.id);
-    for (const p of (shared ?? []) as { id: string }[]) ids.add(p.id);
+    for (const p of ownRows) ids.add(p.id);
+    for (const p of sharedRows) ids.add(p.id);
     return [...ids];
 }

@@ -1,4 +1,6 @@
-import { createServerSupabase } from "./supabase";
+import { db } from "../db/client";
+import { userProfiles } from "../db/schema";
+import { eq } from "drizzle-orm";
 import {
     resolveModel,
     DEFAULT_TITLE_MODEL,
@@ -24,39 +26,48 @@ function resolveTitleModel(apiKeys: UserApiKeys): string {
 
 export async function getUserModelSettings(
     userId: string,
-    db?: ReturnType<typeof createServerSupabase>,
+    _db?: unknown,
 ): Promise<UserModelSettings> {
-    const client = db ?? createServerSupabase();
-    const { data } = await client
-        .from("user_profiles")
-        .select("tabular_model, claude_api_key, gemini_api_key")
-        .eq("user_id", userId)
-        .single();
+    const row = (
+        await db
+            .select({
+                tabularModel: userProfiles.tabularModel,
+                claudeApiKey: userProfiles.claudeApiKey,
+                geminiApiKey: userProfiles.geminiApiKey,
+            })
+            .from(userProfiles)
+            .where(eq(userProfiles.userId, userId))
+            .limit(1)
+    )[0];
 
     const api_keys: UserApiKeys = {
-        claude: data?.claude_api_key ?? null,
-        gemini: data?.gemini_api_key ?? null,
+        claude: row?.claudeApiKey ?? null,
+        gemini: row?.geminiApiKey ?? null,
     };
 
     return {
         title_model: resolveTitleModel(api_keys),
-        tabular_model: resolveModel(data?.tabular_model, DEFAULT_TABULAR_MODEL),
+        tabular_model: resolveModel(row?.tabularModel, DEFAULT_TABULAR_MODEL),
         api_keys,
     };
 }
 
 export async function getUserApiKeys(
     userId: string,
-    db?: ReturnType<typeof createServerSupabase>,
+    _db?: unknown,
 ): Promise<UserApiKeys> {
-    const client = db ?? createServerSupabase();
-    const { data } = await client
-        .from("user_profiles")
-        .select("claude_api_key, gemini_api_key")
-        .eq("user_id", userId)
-        .single();
+    const row = (
+        await db
+            .select({
+                claudeApiKey: userProfiles.claudeApiKey,
+                geminiApiKey: userProfiles.geminiApiKey,
+            })
+            .from(userProfiles)
+            .where(eq(userProfiles.userId, userId))
+            .limit(1)
+    )[0];
     return {
-        claude: data?.claude_api_key ?? null,
-        gemini: data?.gemini_api_key ?? null,
+        claude: row?.claudeApiKey ?? null,
+        gemini: row?.geminiApiKey ?? null,
     };
 }

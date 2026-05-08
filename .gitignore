@@ -5,6 +5,12 @@ out
 build
 .open-next
 
+# Project uses npm; suppress stray lockfiles from other package managers
+backend/pnpm-lock.yaml
+frontend/pnpm-lock.yaml
+backend/bun.lock
+frontend/bun.lock
+
 .env
 .env.*
 !.env.example
