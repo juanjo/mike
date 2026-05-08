@@ -41,8 +41,8 @@ export default function SignupPage() {
         }
 
         // Validate password length
-        if (password.length < 6) {
-            setError("Password must be at least 6 characters");
+        if (password.length < 8) {
+            setError("Password must be at least 8 characters");
             setLoading(false);
             return;
         }
@@ -196,7 +196,7 @@ export default function SignupPage() {
                                 type="password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
-                                placeholder="Create a password (min. 6 characters)"
+                                placeholder="Create a password (min. 8 characters)"
                                 required
                                 className="w-full"
                             />
