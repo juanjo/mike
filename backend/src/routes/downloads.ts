@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { requireAuth } from "../middleware/auth";
-import { createServerSupabase } from "../lib/supabase";
+import { db } from "../db/client";
+import { documents, documentVersions } from "../db/schema";
+import { eq } from "drizzle-orm";
 import { buildContentDisposition, downloadFile } from "../lib/storage";
 import { verifyDownload } from "../lib/downloadTokens";
 import { ensureDocAccess } from "../lib/access";
@@ -25,46 +27,48 @@ downloadsRouter.get("/:token", requireAuth, async (req, res) => {
     if (!info)
         return void res.status(404).json({ detail: "Invalid link" });
 
-    const db = createServerSupabase();
-    let version:
-        | {
-              id: string;
-              document_id: string;
-          }
-        | null = null;
+    try {
+        const byStoragePath = (
+            await db
+                .select({ id: documentVersions.id, documentId: documentVersions.documentId })
+                .from(documentVersions)
+                .where(eq(documentVersions.storagePath, info.path))
+                .limit(1)
+        )[0];
 
-    const { data: byStoragePath } = await db
-        .from("document_versions")
-        .select("id, document_id")
-        .eq("storage_path", info.path)
-        .maybeSingle();
-    if (byStoragePath) {
-        version = byStoragePath as { id: string; document_id: string };
+        if (!byStoragePath)
+            return void res.status(404).json({ detail: "File not found" });
+
+        const doc = (
+            await db
+                .select({ id: documents.id, userId: documents.userId, projectId: documents.projectId })
+                .from(documents)
+                .where(eq(documents.id, byStoragePath.documentId))
+                .limit(1)
+        )[0];
+
+        if (!doc)
+            return void res.status(404).json({ detail: "File not found" });
+
+        const access = await ensureDocAccess(
+            { user_id: doc.userId, project_id: doc.projectId ?? null },
+            userId,
+            userEmail,
+        );
+        if (!access.ok)
+            return void res.status(404).json({ detail: "File not found" });
+
+        const raw = await downloadFile(info.path);
+        if (!raw)
+            return void res.status(404).json({ detail: "File not found" });
+
+        res.setHeader("Content-Type", contentTypeFor(info.filename));
+        res.setHeader(
+            "Content-Disposition",
+            buildContentDisposition("attachment", info.filename),
+        );
+        res.send(Buffer.from(raw));
+    } catch (err) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : "Operation failed" });
     }
-
-    if (!version)
-        return void res.status(404).json({ detail: "File not found" });
-
-    const { data: doc } = await db
-        .from("documents")
-        .select("id, user_id, project_id")
-        .eq("id", version.document_id)
-        .single();
-    if (!doc)
-        return void res.status(404).json({ detail: "File not found" });
-
-    const access = await ensureDocAccess(doc, userId, userEmail, db);
-    if (!access.ok)
-        return void res.status(404).json({ detail: "File not found" });
-
-    const raw = await downloadFile(info.path);
-    if (!raw)
-        return void res.status(404).json({ detail: "File not found" });
-
-    res.setHeader("Content-Type", contentTypeFor(info.filename));
-    res.setHeader(
-        "Content-Disposition",
-        buildContentDisposition("attachment", info.filename),
-    );
-    res.send(Buffer.from(raw));
 });
