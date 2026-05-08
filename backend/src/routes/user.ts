@@ -55,6 +55,59 @@ userRouter.post("/profile", requireAuth, async (_req, res) => {
   }
 });
 
+// PATCH /user/me — partial update of the current user's profile.
+userRouter.patch("/me", requireAuth, async (req, res) => {
+  const userId = res.locals.userId as string;
+  const body = (req.body ?? {}) as {
+    display_name?: string;
+    organisation?: string;
+    tabular_model?: string;
+    claude_api_key?: string | null;
+    gemini_api_key?: string | null;
+    message_credits_used?: number;
+    credits_reset_date?: string;
+  };
+
+  const updates: Partial<typeof userProfiles.$inferInsert> = {};
+  if (typeof body.display_name === "string") updates.displayName = body.display_name;
+  if (typeof body.organisation === "string") updates.organisation = body.organisation;
+  if (typeof body.tabular_model === "string") updates.tabularModel = body.tabular_model;
+  if (body.claude_api_key === null || typeof body.claude_api_key === "string") {
+    updates.claudeApiKey = body.claude_api_key;
+  }
+  if (body.gemini_api_key === null || typeof body.gemini_api_key === "string") {
+    updates.geminiApiKey = body.gemini_api_key;
+  }
+  if (typeof body.message_credits_used === "number") {
+    updates.messageCreditsUsed = body.message_credits_used;
+  }
+  if (typeof body.credits_reset_date === "string") {
+    updates.creditsResetDate = body.credits_reset_date;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    res.status(400).json({ detail: "No allowed fields to update" });
+    return;
+  }
+
+  updates.updatedAt = new Date().toISOString();
+
+  try {
+    const [updated] = await db
+      .update(userProfiles)
+      .set(updates)
+      .where(eq(userProfiles.userId, userId))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ detail: "Profile not found" });
+      return;
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ detail: err instanceof Error ? err.message : "Update failed" });
+  }
+});
+
 // DELETE /user/account — delete the user (cascades to user_profiles via FK).
 userRouter.delete("/account", requireAuth, async (_req, res) => {
   const userId = res.locals.userId as string;
