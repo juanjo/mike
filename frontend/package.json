@@ -16,8 +16,6 @@
     },
     "dependencies": {
         "@auth/drizzle-adapter": "^1.11.2",
-        "@aws-sdk/client-s3": "^3.1025.0",
-        "@aws-sdk/s3-request-presigner": "^3.1025.0",
         "@opennextjs/cloudflare": "^1.13.1",
         "@openrouter/sdk": "^0.3.11",
         "@radix-ui/react-dropdown-menu": "^2.1.16",
