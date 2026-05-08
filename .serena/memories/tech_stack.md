@@ -37,5 +37,4 @@
 
 ## Migration status (2026-05-08)
 
-- **Plan 1 complete:** Postgres + Auth.js + Drizzle foundation; signup, login, and the user-profile route (`/user/me`, `/user/profile`, `/user/account`) are migrated end-to-end. The legacy Supabase npm packages remain installed (frontend) and `frontend/src/lib/supabase.ts` + `backend/src/lib/supabase.ts` still exist — used by every other route/component pending **Plan 2**.
-- **Plan 2 (pending):** rewrite the remaining ~60 backend `db.from(...)` call sites and the ~15 frontend `supabase.*` callers to Drizzle/Auth.js, then delete the Supabase libs and uninstall packages.
+- **Plan 1 + Plan 2 complete:** the codebase no longer depends on Supabase. Postgres + Auth.js + Drizzle is the only data/auth path. `@supabase/*` packages are uninstalled. Legacy `backend/migrations/000_one_shot_schema.sql` is deprecated; Drizzle migrations under `backend/drizzle/` are authoritative.

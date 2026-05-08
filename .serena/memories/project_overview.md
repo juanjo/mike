@@ -14,8 +14,9 @@ A document-centric AI assistant for legal/professional work, organised around:
 ## Repo layout
 
 - `frontend/` — Next.js 16 (React 19) app, deployable to Cloudflare via OpenNext.
-- `backend/` — Express API (TypeScript, Node/`tsx`), Supabase access, S3-compatible storage, document processing, migrations.
-- `backend/migrations/000_one_shot_schema.sql` — full Supabase schema for fresh DBs.
+- `backend/` — Express API (TypeScript, Node/`tsx`), Drizzle DB access, S3-compatible storage, document processing, migrations.
+- `backend/drizzle/` — Drizzle migration files (authoritative schema).
+- `backend/migrations/000_one_shot_schema.sql` — **deprecated** legacy Supabase schema (historical reference only; do not apply to fresh DBs).
 - `LICENSE` — AGPL-3.0-only.
 - `README.md` — setup, required services, checks.
 
